@@ -946,7 +946,7 @@ fun ConversationScreen(
                 },
                 actions = {
                     IconButton(onClick = { isFolderDialogOpen = true }, enabled = !isFolderBatchRunning) {
-                        Icon(Icons.Default.Folder, contentDescription = "Run folder")
+                        Icon(Icons.Default.Description, contentDescription = "Run folder")
                     }
                     // In-chat model switcher button right next to the title on the right
                     Box {
@@ -1641,7 +1641,7 @@ fun ConversationScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text("سيتم إرسال كل ملف SRT/VTT بالتسلسل مع البرومبت الحالي في هذه الدردشة.", style = MaterialTheme.typography.bodySmall)
+                    Text("سيتم إرسال كل ملف SRT/VTT بالتسلسل مع البرومبت الحالي.", style = MaterialTheme.typography.bodySmall)
                     folderBatchStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
                 }
             },
@@ -1653,6 +1653,7 @@ fun ConversationScreen(
                     val keys = container.encryptedKeyManager.getApiKeys()
                     if (keys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
                     val promptText = prompt?.content ?: ""
+                    val modelName = selectedModel.ifBlank { "gemini-2.5-flash" }
                     isFolderBatchRunning = true
                     folderBatchStatus = "بدأ..."
                     coroutineScope.launch {
@@ -1663,50 +1664,35 @@ fun ConversationScreen(
                             val content = runCatching { file.readText().take(30000) }.getOrDefault("")
                             if (content.isBlank()) continue
                             val userText = promptText + "\n\nاسم الملف: ${file.name}\n\nمحتوى الملف:\n" + content
-                            val userMsg = com.example.data.db.ChatMessage(conversationId = conversationId, role = "user", content = "[ملف] ${file.name}", createdAt = System.currentTimeMillis())
-                            val userId = container.database.chatMessageDao().insertMessage(userMsg).toInt()
+                            container.database.messageDao().insertMessage(
+                                com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[ملف] ${file.name}")
+                            )
                             var sent = false
                             var tries = 0
                             while (!sent && tries < keys.size) {
                                 val key = keys[keyIndex % keys.size]; keyIndex++; tries++
-                                val result = container.geminiChatService.sendConversation(
-                                    modelName = selectedModel.ifBlank { "gemini-3.5-flash-lite" },
-                                    promptTemplate = "",
-                                    conversationHistory = emptyList(),
-                                    currentUserMessage = userText,
-                                    userApiKey = key,
-                                    geminiFileUri = null,
-                                    binaryAttachment = null
-                                )
-                                when (result) {
-                                    is com.example.data.gemini.GeminiSendResult.Success -> {
-                                        container.database.chatMessageDao().insertMessage(com.example.data.db.ChatMessage(conversationId = conversationId, role = "model", content = result.modelReply, modelName = selectedModel, createdAt = System.currentTimeMillis()))
-                                        okCount++; sent = true
-                                    }
-                                    is com.example.data.gemini.GeminiSendResult.Error -> {
-                                        if (result.message.contains("429") || result.message.contains("quota", true)) continue
-                                        container.database.chatMessageDao().insertMessage(com.example.data.db.ChatMessage(conversationId = conversationId, role = "model", content = "خطأ: ${result.message}", createdAt = System.currentTimeMillis()))
-                                        break
-                                    }
-                                    is com.example.data.gemini.GeminiSendResult.MaxOutputTokensLimit -> {
-                                        val key2 = keys[keyIndex % keys.size]; keyIndex++
-                                        // simple retry once
-                                        val r2 = container.geminiChatService.sendConversation(
-                                            modelName = selectedModel.ifBlank { "gemini-3.5-flash-lite" },
-                                            promptTemplate = "",
-                                            conversationHistory = emptyList(),
-                                            currentUserMessage = userText + "\n\nأعد JSON مضغوطًا جدًا minified.",
-                                            userApiKey = key2,
-                                            geminiFileUri = null,
-                                            binaryAttachment = null
-                                        )
-                                        if (r2 is com.example.data.gemini.GeminiSendResult.Success) {
-                                            container.database.chatMessageDao().insertMessage(com.example.data.db.ChatMessage(conversationId = conversationId, role = "model", content = r2.modelReply, modelName = selectedModel, createdAt = System.currentTimeMillis()))
-                                            okCount++; sent = true
-                                        } else break
-                                    }
-                                    is com.example.data.gemini.GeminiSendResult.InvalidApiKey -> { folderBatchStatus = "مفتاح غير صالح"; break }
-                                    is com.example.data.gemini.GeminiSendResult.FileDeleted -> break
+                                val full = StringBuilder()
+                                val err = runCatching {
+                                    container.geminiChatService.streamChatResponse(
+                                        apiKey = key,
+                                        modelName = modelName,
+                                        promptSystemInstruction = "",
+                                        history = emptyList(),
+                                        currentUserMessage = userText
+                                    ).collect { chunk -> full.append(chunk) }
+                                }.exceptionOrNull()
+                                if (err == null && full.isNotBlank()) {
+                                    container.database.messageDao().insertMessage(
+                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = full.toString())
+                                    )
+                                    okCount++; sent = true
+                                } else {
+                                    val msg = err?.message ?: "empty"
+                                    if (msg.contains("429") || msg.contains("quota", true) || msg.contains("503")) continue
+                                    container.database.messageDao().insertMessage(
+                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = "خطأ: $msg")
+                                    )
+                                    break
                                 }
                             }
                         }
