@@ -170,8 +170,17 @@ fun ConversationScreen(
     var attachmentFeedback by remember { mutableStateOf<String?>(null) }
     var isFolderDialogOpen by remember { mutableStateOf(false) }
     var folderPathInput by remember { mutableStateOf("/storage/emulated/0/Download/srt") }
+    var folderTreeUri by remember { mutableStateOf<Uri?>(null) }
+    var folderTreeName by remember { mutableStateOf<String?>(null) }
     var isFolderBatchRunning by remember { mutableStateOf(false) }
     var folderBatchStatus by remember { mutableStateOf<String?>(null) }
+    val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            folderTreeUri = uri
+            folderTreeName = DocumentFile.fromTreeUri(context, uri)?.name ?: uri.lastPathSegment
+            folderBatchStatus = "تم اختيار المجلد: ${folderTreeName ?: ""}"
+        }
+    }
 
     // Dialogs
     var isRenameDialogOpen by remember { mutableStateOf(false) }
@@ -1637,18 +1646,41 @@ fun ConversationScreen(
                     OutlinedTextField(
                         value = folderPathInput,
                         onValueChange = { folderPathInput = it },
-                        label = { Text("مسار المجلد") },
+                        label = { Text("مسار المجلد (يدوي)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { folderPickerLauncher.launch(null) }, enabled = !isFolderBatchRunning) {
+                            Text("اختيار مجلد")
+                        }
+                        if (folderTreeUri != null) {
+                            TextButton(onClick = { folderTreeUri = null; folderTreeName = null }, enabled = !isFolderBatchRunning) {
+                                Text("مسح الاختيار")
+                            }
+                        }
+                    }
+                    folderTreeName?.let { Text("المجلد المختار: $it", style = MaterialTheme.typography.bodySmall) }
                     Text("سيتم إرسال كل ملف SRT/VTT بالتسلسل مع البرومبت الحالي.", style = MaterialTheme.typography.bodySmall)
                     folderBatchStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
                 }
             },
             confirmButton = {
                 TextButton(enabled = !isFolderBatchRunning, onClick = {
-                    val folder = java.io.File(folderPathInput.trim())
-                    val files = folder.walkTopDown().filter { it.isFile && (it.extension.lowercase() in listOf("srt","vtt","txt")) }.sortedBy { it.name }.toList()
+                    val treeUri = folderTreeUri
+                    val filesFromTree: List<Pair<String, () -> String>> = if (treeUri != null) {
+                        val doc = DocumentFile.fromTreeUri(context, treeUri)
+                        doc?.listFiles()?.filter { it.isFile && (it.name?.substringAfterLast('.', "")?.lowercase() in listOf("srt","vtt","txt")) }
+                            ?.sortedBy { it.name ?: "" }
+                            ?.map { f -> (f.name ?: "file") to { runCatching { context.contentResolver.openInputStream(f.uri)?.bufferedReader()?.readText().orEmpty() }.getOrDefault("") } }
+                            ?: emptyList()
+                    } else emptyList()
+                    val filesFromPath: List<Pair<String, () -> String>> = if (treeUri == null) {
+                        val folder = java.io.File(folderPathInput.trim())
+                        folder.walkTopDown().filter { it.isFile && (it.extension.lowercase() in listOf("srt","vtt","txt")) }.sortedBy { it.name }
+                            .map { f -> f.name to { runCatching { f.readText() }.getOrDefault("") } }.toList()
+                    } else emptyList()
+                    val files = if (treeUri != null) filesFromTree else filesFromPath
                     if (files.isEmpty()) { folderBatchStatus = "لا توجد ملفات"; return@TextButton }
                     val keys = container.encryptedKeyManager.getApiKeys()
                     if (keys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
@@ -1659,13 +1691,13 @@ fun ConversationScreen(
                     coroutineScope.launch {
                         var keyIndex = 0
                         var okCount = 0
-                        for (file in files) {
-                            folderBatchStatus = "يعالج ${file.name} (${okCount}/${files.size})"
-                            val content = runCatching { file.readText().take(30000) }.getOrDefault("")
+                        for ((name, reader) in files) {
+                            folderBatchStatus = "يعالج ${name} (${okCount}/${files.size})"
+                            val content = runCatching { reader().take(30000) }.getOrDefault("")
                             if (content.isBlank()) continue
-                            val userText = promptText + "\n\nاسم الملف: ${file.name}\n\nمحتوى الملف:\n" + content
+                            val userText = promptText + "\n\nاسم الملف: ${name}\n\nمحتوى الملف:\n" + content
                             container.database.messageDao().insertMessage(
-                                com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[ملف] ${file.name}")
+                                com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[ملف] ${name}")
                             )
                             var sent = false
                             var tries = 0
