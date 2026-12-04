@@ -574,7 +574,7 @@ fun SettingsScreen(
                         coroutineScope.launch {
                             val key = container.encryptedKeyManager.getApiKey()
                             if (key.isNullOrBlank()) {
-                                modelListError = "Add an API key first"
+                                modelRefreshFeedback = "Add an API key first"
                                 isRefreshingModels = false
                                 return@launch
                             }
