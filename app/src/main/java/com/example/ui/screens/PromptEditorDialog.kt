@@ -27,8 +27,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import android.net.Uri
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -85,14 +90,37 @@ fun PromptEditorDialog(
     val initialFormat = remember {
         val raw = initialPrompt?.allowedFileTypes?.lowercase() ?: ""
         when {
-            raw.contains("pdf") -> "pdf"
+            raw.startsWith("folder") -> "folder"
             raw.contains("image") -> "image"
-            raw.contains("audio") -> "audio"
-            raw.contains("doc") || raw.contains("text") -> "doc"
             else -> "chat"
         }
     }
     var selectedFormat by remember { mutableStateOf(initialFormat) }
+    val context = LocalContext.current
+    var selectedFolderUri by remember { mutableStateOf<Uri?>(initialPrompt?.allowedFileTypes?.takeIf { it.startsWith("folder|") }?.substringAfter("folder|", "")?.let { Uri.parse(it) }) }
+    var selectedFolderName by remember { mutableStateOf<String?>(selectedFolderUri?.lastPathSegment?.substringAfterLast(':')) }
+    var selectedFolderCount by remember { mutableStateOf<Int?>(null) }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            selectedFolderUri = uri
+            selectedFolderName = uri.lastPathSegment?.substringAfterLast(':') ?: uri.lastPathSegment
+            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri, android.provider.DocumentsContract.getTreeDocumentId(uri))
+            var count = 0
+            context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                val nameIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (c.moveToNext()) {
+                    val name = if (nameIdx >= 0) c.getString(nameIdx) else null
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    if (name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val ext = name.substringAfterLast('.', "").lowercase()
+                        if (ext in listOf("srt","vtt","txt")) count++
+                    }
+                }
+            }
+            selectedFolderCount = count
+        }
+    }
 
     var titleError by remember { mutableStateOf<String?>(null) }
     var contentError by remember { mutableStateOf<String?>(null) }
@@ -202,10 +230,8 @@ fun PromptEditorDialog(
                     ) {
                         val formatOptions = listOf(
                             Triple("chat", "Chat (No files)", Icons.AutoMirrored.Filled.Chat),
-                            Triple("pdf", "PDF", Icons.Default.PictureAsPdf),
-                            Triple("doc", "Doc", Icons.Default.Description),
-                            Triple("image", "Image", Icons.Default.Image),
-                            Triple("audio", "Audio", Icons.Default.AudioFile)
+                            Triple("folder", "Folder", Icons.Default.Folder),
+                            Triple("image", "Image", Icons.Default.Image)
                         )
                         formatOptions.forEach { (typeKey, label, icon) ->
                             val isSelected = selectedFormat == typeKey
@@ -240,10 +266,8 @@ fun PromptEditorDialog(
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = when (selectedFormat) {
-                            "pdf" -> "Dedicated to PDF. File picker opens when tapping prompt."
-                            "doc" -> "Dedicated to Word/Text docs. File picker opens when tapping prompt."
+                            "folder" -> "Folder: اختر مجلدًا من الهاتف وسيتم اكتشاف ملفات SRT/VTT/TXT والعمل عليها بالبرومبت."
                             "image" -> "Dedicated to Images/Photos. Photo picker opens when tapping prompt."
-                            "audio" -> "Dedicated to Audio files. Audio picker opens when tapping prompt."
                             else -> "Chat only. Direct entry without files."
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -258,6 +282,17 @@ fun PromptEditorDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
+                    }
+
+                    if (selectedFormat == "folder") {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Button(onClick = { folderPicker.launch(null) }) { Text("اختيار مجلد") }
+                            Column {
+                                Text(selectedFolderName?.let { "المجلد: $it" } ?: "لم يتم اختيار مجلد", style = MaterialTheme.typography.bodySmall)
+                                selectedFolderCount?.let { Text("عدد الملفات: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                            }
+                        }
                     }
                 }
 
@@ -361,8 +396,13 @@ fun PromptEditorDialog(
                         contentError = "Prompt content is required"
                         hasError = true
                     }
+                    if (selectedFormat == "folder" && selectedFolderUri == null) {
+                        typeError = "اختر مجلدًا أولاً"
+                        hasError = true
+                    }
                     if (!hasError) {
-                        onSave(cleanTitle, cleanContent, selectedIcon, selectedFormat, autoExecuteOnFile)
+                        val allowed = if (selectedFormat == "folder") "folder|${selectedFolderUri}" else selectedFormat
+                        onSave(cleanTitle, cleanContent, selectedIcon, allowed, autoExecuteOnFile)
                     }
                 },
                 modifier = Modifier.testTag("save_prompt_button")

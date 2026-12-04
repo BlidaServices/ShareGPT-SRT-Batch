@@ -169,7 +169,6 @@ fun ConversationScreen(
     var attachmentProcessingMessage by remember { mutableStateOf<String?>(null) }
     var attachmentFeedback by remember { mutableStateOf<String?>(null) }
     var isFolderDialogOpen by remember { mutableStateOf(false) }
-    var folderPathInput by remember { mutableStateOf("/storage/emulated/0/Download/srt") }
     var folderTreeUri by remember { mutableStateOf<Uri?>(null) }
     var folderTreeName by remember { mutableStateOf<String?>(null) }
     var isFolderBatchRunning by remember { mutableStateOf(false) }
@@ -179,6 +178,20 @@ fun ConversationScreen(
             folderTreeUri = uri
             folderTreeName = uri.lastPathSegment?.substringAfterLast(':') ?: uri.lastPathSegment
             folderBatchStatus = "تم اختيار المجلد: ${folderTreeName ?: ""}"
+        }
+    }
+
+    LaunchedEffect(conversationId) {
+        val prefs = context.getSharedPreferences("srt_batch_prefs", android.content.Context.MODE_PRIVATE)
+        if (prefs.getBoolean("open_folder_$conversationId", false)) {
+            val uriStr = prefs.getString("folder_uri_$conversationId", null)
+            if (!uriStr.isNullOrBlank()) {
+                folderTreeUri = Uri.parse(uriStr)
+                folderTreeName = folderTreeUri?.lastPathSegment?.substringAfterLast(':')
+            }
+            prefs.edit().remove("open_folder_$conversationId").apply()
+            isFolderDialogOpen = true
+            folderBatchStatus = "اضغط فحص الملفات ثم ابدأ"
         }
     }
 
@@ -1639,40 +1652,33 @@ fun ConversationScreen(
 
     if (isFolderDialogOpen) {
         val prefs = remember { context.getSharedPreferences("srt_batch_prefs", android.content.Context.MODE_PRIVATE) }
-        val progressKey = "progress_${conversationId}_${folderTreeUri?.toString() ?: folderPathInput.trim()}"
+        val progressKey = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
         val savedProgress = prefs.getInt(progressKey, 0)
         var detectedFiles by remember { mutableStateOf<List<Pair<String, () -> String>>>(emptyList()) }
         var detectedLabel by remember { mutableStateOf("") }
 
         fun scanFiles(): List<Pair<String, () -> String>> {
-            val treeUri = folderTreeUri
-            val filesFromTree: List<Pair<String, () -> String>> = if (treeUri != null) {
-                val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getTreeDocumentId(treeUri))
-                val items = mutableListOf<Pair<String, Uri>>()
-                context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
-                    val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val nameIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val mimeIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    while (c.moveToNext()) {
-                        val id = if (idIdx >= 0) c.getString(idIdx) else null
-                        val name = if (nameIdx >= 0) c.getString(nameIdx) else null
-                        val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
-                        if (id != null && name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
-                            val ext = name.substringAfterLast('.', "").lowercase()
-                            if (ext in listOf("srt", "vtt", "txt")) {
-                                val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-                                items.add(name to fileUri)
-                            }
+            val treeUri = folderTreeUri ?: return emptyList()
+            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getTreeDocumentId(treeUri))
+            val items = mutableListOf<Pair<String, Uri>>()
+            context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (c.moveToNext()) {
+                    val id = if (idIdx >= 0) c.getString(idIdx) else null
+                    val name = if (nameIdx >= 0) c.getString(nameIdx) else null
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    if (id != null && name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val ext = name.substringAfterLast('.', "").lowercase()
+                        if (ext in listOf("srt", "vtt", "txt")) {
+                            val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+                            items.add(name to fileUri)
                         }
                     }
                 }
-                items.sortedBy { it.first }.map { (name, uri) -> name to { runCatching { context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty() }.getOrDefault("") } }
-            } else {
-                val folder = java.io.File(folderPathInput.trim())
-                if (!folder.exists()) emptyList() else folder.walkTopDown().filter { it.isFile && (it.extension.lowercase() in listOf("srt","vtt","txt")) }.sortedBy { it.name }
-                    .map { f -> f.name to { runCatching { f.readText() }.getOrDefault("") } }.toList()
             }
-            return filesFromTree
+            return items.sortedBy { it.first }.map { (name, uri) -> name to { runCatching { context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty() }.getOrDefault("") } }
         }
 
         AlertDialog(
@@ -1680,13 +1686,6 @@ fun ConversationScreen(
             title = { Text("تشغيل على مجلد SRT") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = folderPathInput,
-                        onValueChange = { folderPathInput = it },
-                        label = { Text("مسار المجلد (يدوي اختياري)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { folderPickerLauncher.launch(null) }, enabled = !isFolderBatchRunning) {
                             Text("اختيار مجلد")
@@ -1694,8 +1693,8 @@ fun ConversationScreen(
                         TextButton(onClick = {
                             val files = scanFiles()
                             detectedFiles = files
-                            val from = prefs.getInt("progress_${conversationId}_${folderTreeUri?.toString() ?: folderPathInput.trim()}", 0)
-                            detectedLabel = "تم اكتشاف ${files.size} ملف" + if (from > 0 && from < files.size) " (استئناف من ${from + 1})" else ""
+                            val from = prefs.getInt("progress_${conversationId}_${folderTreeUri?.toString() ?: ""}", 0)
+                            detectedLabel = if (folderTreeUri == null) "اختر مجلدًا أولاً" else "تم اكتشاف ${files.size} ملف" + if (from > 0 && from < files.size) " (استئناف من ${from + 1})" else ""
                             folderBatchStatus = detectedLabel
                         }, enabled = !isFolderBatchRunning) {
                             Text("فحص الملفات")
@@ -1720,7 +1719,7 @@ fun ConversationScreen(
                         "حلل نص SRT/AUTO-SUB هذا واستخرج الأسئلة/المسائل مع طوابع زمنية دقيقة، وأعد JSON مضغوط minified فقط بالشكل: {\"items\":[{\"question\":\"\",\"timestamps\":[\"HH:MM:SS\"],\"variants\":[\"\",\"\"]}]}. استخرج أكبر عدد مفيد من المسائل واكتب variants كثيرة بصيغ بحث مختلفة."
                     }
                     val modelName = selectedModel.ifBlank { "gemini-2.5-flash" }
-                    val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: folderPathInput.trim()}"
+                    val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
                     val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, files.size)
                     isFolderBatchRunning = true
                     folderBatchStatus = "بدأ من ${startIndex + 1}/${files.size}..."
@@ -1780,7 +1779,7 @@ fun ConversationScreen(
             dismissButton = {
                 Row {
                     TextButton(onClick = {
-                        val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: folderPathInput.trim()}"
+                        val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
                         prefs.edit().remove(keyProgress).apply()
                         folderBatchStatus = "تم تصفير التقدم"
                     }) { Text("تصفير التقدم") }

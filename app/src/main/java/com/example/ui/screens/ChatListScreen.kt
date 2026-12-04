@@ -220,6 +220,7 @@ fun ChatListScreen(
     fun initiateChatFlowWithPrompt(prompt: Prompt) {
         val raw = prompt.allowedFileTypes.lowercase()
         val primaryType = when {
+            raw.startsWith("folder") -> "folder"
             raw.contains("pdf") -> "pdf"
             raw.contains("image") -> "image"
             raw.contains("audio") -> "audio"
@@ -238,6 +239,22 @@ fun ChatListScreen(
                     lastMessageAt = System.currentTimeMillis()
                 )
                 val newId = container.database.conversationDao().insertConversation(newConv)
+                isBottomSheetOpen = false
+                onOpenConversation(newId)
+            }
+        } else if (primaryType == "folder") {
+            coroutineScope.launch {
+                val newConv = Conversation(
+                    promptId = prompt.id,
+                    title = prompt.title,
+                    createdAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                    lastMessageAt = System.currentTimeMillis()
+                )
+                val newId = container.database.conversationDao().insertConversation(newConv)
+                val folderUri = prompt.allowedFileTypes.substringAfter("folder|", "")
+                context.getSharedPreferences("srt_batch_prefs", android.content.Context.MODE_PRIVATE)
+                    .edit().putString("folder_uri_$newId", folderUri).putBoolean("open_folder_$newId", true).apply()
                 isBottomSheetOpen = false
                 onOpenConversation(newId)
             }
