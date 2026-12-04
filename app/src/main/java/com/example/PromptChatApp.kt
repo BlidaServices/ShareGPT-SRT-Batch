@@ -32,7 +32,7 @@ class PromptChatApp : Application() {
 
         // Fetch all models list on launch from remote link
         applicationScope.launch(Dispatchers.IO) {
-            container.modelListService.fetchFromRemote()
+            container.encryptedKeyManager.getApiKey()?.let { container.modelListService.fetchFromRemote(it) }
             val currentDefault = container.userPreferencesRepository.defaultModelFlow.first()
             val cached = container.database.cachedModelDao().getCachedModelsList()
             if (cached.isNotEmpty()) {

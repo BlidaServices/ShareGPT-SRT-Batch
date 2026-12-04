@@ -65,6 +65,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -169,6 +170,7 @@ fun ConversationScreen(
     var attachmentProcessingMessage by remember { mutableStateOf<String?>(null) }
     var attachmentFeedback by remember { mutableStateOf<String?>(null) }
     var isFolderDialogOpen by remember { mutableStateOf(false) }
+    var selectedModelFamily by remember { mutableStateOf("Flash") }
     var folderTreeUri by remember { mutableStateOf<Uri?>(null) }
     var folderTreeName by remember { mutableStateOf<String?>(null) }
     var isFolderBatchRunning by remember { mutableStateOf(false) }
@@ -1019,14 +1021,22 @@ fun ConversationScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             val availableModels = if (cachedModels.isEmpty()) {
-                                listOf("gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash")
+                                listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")
                             } else {
                                 cachedModels.map { it.name }
                             }
+                            val families = listOf("Flash", "Pro", "Nano", "TTS", "Veo", "Transcript", "Image", "Embedding", "AQA", "Other", "All")
+                                .filter { f -> f == "All" || availableModels.any { ModelFamily.familyOf(it) == f } }
+                            Row(modifier = Modifier.padding(horizontal = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                families.forEach { fam ->
+                                    FilterChip(selected = selectedModelFamily == fam, onClick = { selectedModelFamily = fam }, label = { Text(fam, fontSize = 11.sp) })
+                                }
+                            }
+                            val filtered = availableModels.filter { selectedModelFamily == "All" || ModelFamily.familyOf(it) == selectedModelFamily }
 
-                            availableModels.forEach { modelName ->
+                            filtered.forEach { modelName ->
                                 val cleanName = modelName.replace("models/", "")
-                                val isCurrent = selectedModel == modelName || selectedModel == cleanName || (selectedModel.isBlank() && cleanName == "gemini-1.5-flash")
+                                val isCurrent = selectedModel == modelName || selectedModel == cleanName || (selectedModel.isBlank() && "flash" in cleanName.lowercase())
                                 DropdownMenuItem(
                                     text = {
                                         Text(

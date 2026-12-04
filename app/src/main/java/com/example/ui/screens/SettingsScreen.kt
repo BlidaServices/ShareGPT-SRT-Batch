@@ -85,6 +85,7 @@ import com.example.data.prefs.AppThemeMode
 import com.example.data.prefs.RetentionPeriod
 import com.example.data.remote.KeyValidationResult
 import com.example.data.remote.ModelFetchResult
+import com.example.data.remote.ModelFamily
 import com.example.di.AppContainer
 import com.example.ui.theme.getThemePreviewColors
 import kotlinx.coroutines.launch
@@ -110,6 +111,7 @@ fun SettingsScreen(
 
     // Cached models
     val cachedModels by container.database.cachedModelDao().getAllCachedModels().collectAsState(initial = emptyList())
+    var selectedModelFamily by remember { mutableStateOf("Flash") }
 
     // API Key states
     var apiKeyInput by remember { mutableStateOf(container.encryptedKeyManager.getApiKey() ?: "") }
@@ -398,8 +400,15 @@ fun SettingsScreen(
                                 when (val result = container.apiKeyValidator.validateKey(candidateKeys.first())) {
                                     is KeyValidationResult.Valid -> {
                                         container.encryptedKeyManager.saveApiKeys(candidateKeys)
+                                        val fetch = container.modelListService.fetchFromRemote(candidateKeys.first())
+                                        if (fetch is com.example.data.remote.ModelFetchResult.Success) {
+                                            val flash = fetch.models.firstOrNull { "flash" in it.lowercase() } ?: fetch.models.firstOrNull()
+                                            if (!flash.isNullOrBlank()) container.userPreferencesRepository.setDefaultModel(flash)
+                                            keyValidationMessage = "Verified ${candidateKeys.size} key(s), loaded ${fetch.count} models"
+                                        } else {
+                                            keyValidationMessage = "Verified and saved ${candidateKeys.size} key(s) (model refresh failed)"
+                                        }
                                         isKeyValidSuccess = true
-                                        keyValidationMessage = "Verified and saved ${candidateKeys.size} key(s)"
                                     }
                                     is KeyValidationResult.InvalidKey -> {
                                         container.encryptedKeyManager.markInvalid()
@@ -481,13 +490,28 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    val activeModel = defaultModel.ifBlank { cachedModels.firstOrNull()?.name ?: "" }
+                    val allNames = cachedModels.map { it.name }
+                    val families = listOf("Flash", "Pro", "Nano", "TTS", "Veo", "Transcript", "Image", "Embedding", "AQA", "Other", "All")
+                        .filter { it == "All" || it in ModelFamily.families(allNames) }
+                    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        families.forEach { fam ->
+                            FilterChip(
+                                selected = selectedModelFamily == fam,
+                                onClick = { selectedModelFamily = fam },
+                                label = { Text(fam) }
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val filteredModels = cachedModels.filter { selectedModelFamily == "All" || ModelFamily.familyOf(it.name) == selectedModelFamily }
+                    val activeModel = defaultModel.ifBlank { allNames.firstOrNull { "flash" in it.lowercase() } ?: allNames.firstOrNull() ?: "" }
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        cachedModels.forEachIndexed { index, model ->
+                        filteredModels.forEachIndexed { index, model ->
                             val isSelected = activeModel == model.name
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -521,13 +545,13 @@ fun SettingsScreen(
                                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (index == 0) {
+                                    if ("flash" in model.name.lowercase() && index == 0) {
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
                                         ) {
                                             Text(
-                                                text = "Recommended",
+                                                text = "Flash",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -548,12 +572,19 @@ fun SettingsScreen(
                         isRefreshingModels = true
                         modelRefreshFeedback = null
                         coroutineScope.launch {
-                            val result = container.modelListService.fetchFromRemote()
+                            val key = container.encryptedKeyManager.getApiKey()
+                            if (key.isNullOrBlank()) {
+                                modelListError = "Add an API key first"
+                                isRefreshingModels = false
+                                return@launch
+                            }
+                            val result = container.modelListService.fetchFromRemote(key)
                             when (result) {
                                 is ModelFetchResult.Success -> {
                                     modelRefreshFeedback = "Updated ${result.count} models"
                                     if (defaultModel.isBlank() && result.models.isNotEmpty()) {
-                                        container.userPreferencesRepository.setDefaultModel(result.models.first())
+                                        val flash = result.models.firstOrNull { "flash" in it.lowercase() } ?: result.models.first()
+                                        container.userPreferencesRepository.setDefaultModel(flash)
                                     }
                                 }
                                 is ModelFetchResult.Error -> {
