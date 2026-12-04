@@ -177,7 +177,7 @@ fun ConversationScreen(
     val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             folderTreeUri = uri
-            folderTreeName = DocumentFile.fromTreeUri(context, uri)?.name ?: uri.lastPathSegment
+            folderTreeName = uri.lastPathSegment?.substringAfterLast(':') ?: uri.lastPathSegment
             folderBatchStatus = "تم اختيار المجلد: ${folderTreeName ?: ""}"
         }
     }
@@ -1669,11 +1669,26 @@ fun ConversationScreen(
                 TextButton(enabled = !isFolderBatchRunning, onClick = {
                     val treeUri = folderTreeUri
                     val filesFromTree: List<Pair<String, () -> String>> = if (treeUri != null) {
-                        val doc = DocumentFile.fromTreeUri(context, treeUri)
-                        doc?.listFiles()?.filter { it.isFile && (it.name?.substringAfterLast('.', "")?.lowercase() in listOf("srt","vtt","txt")) }
-                            ?.sortedBy { it.name ?: "" }
-                            ?.map { f -> (f.name ?: "file") to { runCatching { context.contentResolver.openInputStream(f.uri)?.bufferedReader()?.readText().orEmpty() }.getOrDefault("") } }
-                            ?: emptyList()
+                        val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getTreeDocumentId(treeUri))
+                        val items = mutableListOf<Pair<String, Uri>>()
+                        context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                            val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                            val nameIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                            val mimeIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                            while (c.moveToNext()) {
+                                val id = if (idIdx >= 0) c.getString(idIdx) else null
+                                val name = if (nameIdx >= 0) c.getString(nameIdx) else null
+                                val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                                if (id != null && name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                                    val ext = name.substringAfterLast('.', "").lowercase()
+                                    if (ext in listOf("srt", "vtt", "txt")) {
+                                        val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+                                        items.add(name to fileUri)
+                                    }
+                                }
+                            }
+                        }
+                        items.sortedBy { it.first }.map { (name, uri) -> name to { runCatching { context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty() }.getOrDefault("") } }
                     } else emptyList()
                     val filesFromPath: List<Pair<String, () -> String>> = if (treeUri == null) {
                         val folder = java.io.File(folderPathInput.trim())
