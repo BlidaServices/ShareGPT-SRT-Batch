@@ -1729,7 +1729,11 @@ fun ConversationScreen(
                     val keys = container.encryptedKeyManager.getApiKeys()
                     if (keys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
                     val promptText = prompt?.content?.trim().orEmpty().ifBlank {
-                        "حلل نص SRT/AUTO-SUB هذا واستخرج الأسئلة/المسائل مع طوابع زمنية دقيقة، وأعد JSON مضغوط minified فقط بالشكل: {\"items\":[{\"question\":\"\",\"timestamps\":[\"HH:MM:SS\"],\"variants\":[\"\",\"\"]}]}. استخرج أكبر عدد مفيد من المسائل واكتب variants كثيرة بصيغ بحث مختلفة."
+                        """أنت محلل محتوى عربي وخبير SEO للفيديوهات.
+ستصلك ترجمة/تفريغ SRT/VTT. استخرج كل سؤال/مسألة/إشكال/حكم/فائدة مهمة في النص مع طوابعها الزمنية.
+أرجع JSON مضغوط minified فقط بدون Markdown وبدون أي شرح بهذا الشكل:
+{"video_id":"","items":[{"id":1,"type":"question|issue|ruling|definition|objection|benefit","question":"سؤال واضح","answer_hint":"خلاصة قصيرة من النص فقط","timestamps":["HH:MM:SS"],"keywords":["..."],"seo_questions":["..."],"variants":["..."]}]}
+قواعد: غطِّ الفيديو كاملًا. لكل عنصر 30-50 seo_questions متنوعة (استفهامي/غير استفهامي/قصير/طويل/سهل/صعب/عامية/فصحى/عنوان/نية بحثية). variants 10 إضافية. keywords 5-12. timestamps كل الأوقات. answer_hint من النص فقط. JSON صالح فقط."""
                     }
                     val modelName = selectedModel.ifBlank { "gemini-2.5-flash" }
                     val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
@@ -1763,9 +1767,57 @@ fun ConversationScreen(
                                     ).collect { chunk -> full.append(chunk) }
                                 }.exceptionOrNull()
                                 if (err == null && full.isNotBlank()) {
+                                    val answer = full.toString()
                                     container.database.messageDao().insertMessage(
-                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = full.toString())
+                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer)
                                     )
+                                    // Save JSON to selected folder as <id>.json
+                                    runCatching {
+                                        val treeUri = folderTreeUri
+                                        if (treeUri != null) {
+                                            val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                                            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                                            var resultsFolderId: String? = null
+                                            context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                                while (c.moveToNext()) {
+                                                    val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                    val m = if (mIdx >= 0) c.getString(mIdx) else null
+                                                    val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                    if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
+                                                }
+                                            }
+                                            val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                            val targetFolderUri = if (resultsFolderId != null) {
+                                                android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId)
+                                            } else {
+                                                android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results")
+                                                    ?: parentDocUri
+                                            }
+                                            val outName = name.substringBeforeLast('.') + ".json"
+                                            // delete existing same name
+                                            val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
+                                            context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                while (c.moveToNext()) {
+                                                    val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                    val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                    if (n == outName && idv != null) {
+                                                        val delUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)
+                                                        android.provider.DocumentsContract.deleteDocument(context.contentResolver, delUri)
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                            val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
+                                            if (outUri != null) {
+                                                context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
+                                            }
+                                        }
+                                    }
                                     okCount++; sent = true
                                     prefs.edit().putInt(keyProgress, i + 1).apply()
                                 } else {

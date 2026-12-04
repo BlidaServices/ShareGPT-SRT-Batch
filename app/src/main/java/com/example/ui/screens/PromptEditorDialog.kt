@@ -240,6 +240,9 @@ fun PromptEditorDialog(
                                 onClick = {
                                     selectedFormat = typeKey
                                     typeError = null
+                                    if (typeKey == "folder" && content.isBlank()) {
+                                        content = "أنت محلل محتوى عربي وخبير SEO للفيديوهات.\nستصلك ترجمة/تفريغ SRT/VTT. استخرج كل سؤال/مسألة/إشكال/حكم/فائدة مهمة في النص مع طوابعها الزمنية.\n\nأرجع JSON مضغوط minified فقط بدون Markdown وبدون أي شرح بهذا الشكل:\n{\"video_id\":\"\",\"items\":[{\"id\":1,\"type\":\"question|issue|ruling|definition|objection|benefit\",\"question\":\"سؤال واضح\",\"answer_hint\":\"خلاصة قصيرة من النص فقط\",\"timestamps\":[\"HH:MM:SS\"],\"keywords\":[\"...\"],\"seo_questions\":[\"...\"],\"variants\":[\"...\"]}]}\n\nقواعد:\n- غطِّ الفيديو كاملًا واستخرج أكبر عدد ممكن من العناصر.\n- لكل عنصر اكتب 30 إلى 50 صيغة SEO مختلفة في seo_questions (لا تكرر نفس المعنى).\n- نوّع الأساليب: استفهامي/غير استفهامي، قصير/طويل، سهل/صعب، مباشر/غير مباشر، عامية/فصحى، نية بحثية، عنوان، شرح/حكم/الرد على/هل/ما/كيف/لماذا/متى.\n- variants: 10 صيغ إضافية مختلفة.\n- keywords: 5-12 كلمة.\n- timestamps: كل الأوقات المرتبطة بالمسألة.\n- answer_hint من النص فقط.\n- لا تدمج مسائل مختلفة. أعد JSON صالح فقط."
+                                    }
                                 },
                                 leadingIcon = {
                                     Icon(
