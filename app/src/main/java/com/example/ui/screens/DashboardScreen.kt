@@ -295,75 +295,114 @@ fun DashboardScreen(container: AppContainer) {
                                 statusMsg = "جارٍ المعالجة..."
                                 val keyProgress = "progress_dashboard_${tree}"
                                 val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
-                                scope.launch {
-                                    val keyIndex = AtomicInteger(0)
-                                    val doneCount = AtomicInteger(0)
-                                    val sem = Semaphore(max(1, keys.size))
-                                    val rateMutex = Mutex()
+                                scope.launch(Dispatchers.IO) {
+                                    var keyPos = 0
                                     var nextAllowedAt = 0L
-                                    val jobs = rows.indices.drop(startIndex).map { idx ->
-                                        async(Dispatchers.IO) {
-                                            sem.acquire()
-                                            try {
-                                                if (stopFlag.get()) return@async
-                                                val row = rows[idx]
-                                                if (row.status == "ok") { doneCount.incrementAndGet(); return@async }
-                                                updateRow(idx) { it.copy(status = "running", code = "...", detail = "") }
-                                                val content = runCatching { context.contentResolver.openInputStream(row.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
-                                                if (content.isBlank()) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") }; return@async }
-                                                val fullPrompt = promptText + "\n\nاسم الملف: ${row.name}\nvideo_id:${row.id}\n\nمحتوى الملف:\n" + content
-                                                var sent = false
-                                                var modelIdx = 0
-                                                while (!sent && modelIdx < models.size && !stopFlag.get()) {
-                                                    val modelName = models[modelIdx]
-                                                    var tries = 0
-                                                    var exhausted429 = 0
-                                                    while (!sent && tries < keys.size && !stopFlag.get()) {
-                                                        val apiKey = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
-                                                        tries++
-                                                        if (minInterval > 0) {
-                                                            rateMutex.lock()
-                                                            try {
-                                                                val now = System.currentTimeMillis()
-                                                                val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                                nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
-                                                                if (waitMs > 0) delay(waitMs)
-                                                            } finally { rateMutex.unlock() }
-                                                        }
-                                                        updateRow(idx) { it.copy(status = "running", code = "...", model = modelName) }
-                                                        val full = StringBuilder()
-                                                        val err = runCatching {
-                                                            container.geminiChatService.streamChatResponse(apiKey = apiKey, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
-                                                                .collect { chunk -> full.append(chunk) }
-                                                        }.exceptionOrNull()
-                                                        if (err == null && full.isNotBlank()) {
-                                                            val answer = full.toString()
-                                                            saveResultJson(context, tree, row.id, answer)
-                                                            updateRow(idx) { it.copy(status = "ok", code = "200", detail = "تم", model = modelName) }
-                                                            val d = doneCount.incrementAndGet()
-                                                            prefs.edit().putInt(keyProgress, startIndex + d).apply()
-                                                            sent = true
-                                                        } else {
-                                                            val info = classifyError(err ?: RuntimeException("empty response"))
-                                                            when (info.kind) {
-                                                                "rate" -> { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = info.short, model = modelName) }; exhausted429++ }
-                                                                "badkey" -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح/صلاحية", model = modelName) } }
-                                                                "notfound" -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) }; break }
-                                                                "server" -> { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خادم", model = modelName) } }
-                                                                else -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short, model = modelName) }; break }
+                                    var processed = 0
+                                    outer@ for (idx in rows.indices.drop(startIndex)) {
+                                        if (stopFlag.get()) break@outer
+                                        val rowNow = rows.getOrNull(idx) ?: continue
+                                        if (rowNow.status == "ok") { continue }
+                                        withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "running", code = "...", detail = "بدء", model = "") } }
+                                        val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
+                                        if (content.isBlank()) {
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
+                                            prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                            continue
+                                        }
+                                        val fullPrompt = promptText + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + content
+                                        var sent = false
+                                        var stopAll = false
+                                        for (modelName in models) {
+                                            if (sent || stopAll || stopFlag.get()) break
+                                            var consecutive429 = 0
+                                            var fullCyclesAll429 = 0
+                                            var attempts = 0
+                                            val maxAttempts = keys.size * 3 // safety cap
+                                            while (!sent && !stopAll && !stopFlag.get() && attempts < maxAttempts) {
+                                                val key = keys[Math.floorMod(keyPos, keys.size)]
+                                                val keyNum = Math.floorMod(keyPos, keys.size) + 1
+                                                keyPos++
+                                                attempts++
+                                                if (minInterval > 0) {
+                                                    val now = System.currentTimeMillis()
+                                                    val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                    nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
+                                                    if (waitMs > 0) delay(waitMs)
+                                                }
+                                                withContext(Dispatchers.Main) {
+                                                    statusMsg = "ملف ${startIndex + processed + 1}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
+                                                    updateRow(idx) { it.copy(status = "running", code = "...", detail = "مفتاح $keyNum/${keys.size}", model = modelName) }
+                                                }
+                                                val full = StringBuilder()
+                                                val err = runCatching {
+                                                    container.geminiChatService.streamChatResponse(apiKey = key, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
+                                                        .collect { chunk -> full.append(chunk) }
+                                                }.exceptionOrNull()
+                                                if (err == null && full.isNotBlank()) {
+                                                    val answer = full.toString()
+                                                    saveResultJson(context, tree, rowNow.id, answer)
+                                                    prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                                    withContext(Dispatchers.Main) {
+                                                        updateRow(idx) { it.copy(status = "ok", code = "200", detail = "مفتاح $keyNum", model = modelName) }
+                                                        statusMsg = "تم ${idx + 1}/${rows.size}"
+                                                    }
+                                                    sent = true
+                                                    break
+                                                } else {
+                                                    val info = classifyError(err ?: RuntimeException("empty response"))
+                                                    when (info.kind) {
+                                                        "rate" -> {
+                                                            consecutive429++
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum", model = modelName) } }
+                                                            if (consecutive429 >= keys.size) {
+                                                                fullCyclesAll429++
+                                                                consecutive429 = 0
+                                                                if (fullCyclesAll429 >= 2) {
+                                                                    stopAll = true
+                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 (دورتين) على $modelName" }
+                                                                    break
+                                                                }
+                                                                // دورة كاملة 429 -> نعود لأول مفتاح ونكمل (المؤشر بالفعل دار بالمودولو)
+                                                                withContext(Dispatchers.Main) { statusMsg = "كل المفاتيح 429 - إعادة المحاولة من المفتاح الأول..." }
+                                                                continue
                                                             }
+                                                            continue // جرّب المفتاح التالي
+                                                        }
+                                                        "badkey" -> {
+                                                            consecutive429 = 0
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
+                                                            continue // جرّب المفتاح التالي
+                                                        }
+                                                        "notfound" -> {
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
+                                                            break // جرّب موديل آخر
+                                                        }
+                                                        "server" -> {
+                                                            consecutive429 = 0
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خطأ خادم $keyNum", model = modelName) } }
+                                                            continue
+                                                        }
+                                                        else -> {
+                                                            consecutive429 = 0
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short.take(40), model = modelName) } }
+                                                            break
                                                         }
                                                     }
-                                                    if (!sent && exhausted429 >= keys.size) { modelIdx++; continue }
-                                                    if (!sent) break
                                                 }
-                                                if (!sent && !stopFlag.get()) updateRow(idx) { r -> if (r.status == "ok") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) }
-                                            } finally { sem.release() }
+                                            }
                                         }
+                                        if (stopAll) { stopFlag.set(true); break@outer }
+                                        if (!sent && !stopFlag.get()) {
+                                            withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
+                                        }
+                                        prefs.edit().putInt(keyProgress, idx + 1).apply()
                                     }
-                                    jobs.awaitAll()
-                                    running = false
-                                    statusMsg = if (stopFlag.get()) "تم الإيقاف" else "اكتمل"
+                                    withContext(Dispatchers.Main) {
+                                        running = false
+                                        val doneNow = rows.count { it.status == "ok" }
+                                        statusMsg = if (stopFlag.get()) "تم الإيقاف ($doneNow/${rows.size} ناجح)" else "اكتمل ($doneNow/${rows.size} ناجح)"
+                                    }
                                 }
                             }, enabled = !running, modifier = Modifier.weight(1f)) {
                                 Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text("بدء")
