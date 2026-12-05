@@ -182,6 +182,7 @@ fun ConversationScreen(
     var folderBatchStatus by remember { mutableStateOf<String?>(null) }
     var batchConcurrencyText by remember { mutableStateOf("2") }
     var batchRpmText by remember { mutableStateOf("10") }
+    var batchKeysCountText by remember { mutableStateOf("1") }
     val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             folderTreeUri = uri
@@ -1723,10 +1724,11 @@ fun ConversationScreen(
                         Text("سيتم العمل على: ${detectedFiles.take(5).joinToString { it.first }}${if (detectedFiles.size > 5) " ..." else ""}", style = MaterialTheme.typography.bodySmall)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = batchKeysCountText, onValueChange = { batchKeysCountText = it.filter { c -> c.isDigit() }.take(2) }, label = { Text("عدد المفاتيح") }, singleLine = true, modifier = Modifier.weight(1f))
                         OutlinedTextField(value = batchConcurrencyText, onValueChange = { batchConcurrencyText = it.filter { c -> c.isDigit() }.take(2) }, label = { Text("متزامن") }, singleLine = true, modifier = Modifier.weight(1f))
                         OutlinedTextField(value = batchRpmText, onValueChange = { batchRpmText = it.filter { c -> c.isDigit() }.take(3) }, label = { Text("طلب/دقيقة") }, singleLine = true, modifier = Modifier.weight(1f))
                     }
-                    Text("مثال: متزامن 2-10 ، طلب/دقيقة 10 (0 = بدون حد).", style = MaterialTheme.typography.bodySmall)
+                    Text("مثال: 3 مفاتيح + متزامن 3 = طلب واحد لكل مفتاح.", style = MaterialTheme.typography.bodySmall)
                     Text("سيتم استخدام البرومبت الحالي. قبل البدء اضغط فحص الملفات ثم ابدأ.", style = MaterialTheme.typography.bodySmall)
                     folderBatchStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
                 }
@@ -1735,8 +1737,10 @@ fun ConversationScreen(
                 TextButton(enabled = !isFolderBatchRunning, onClick = {
                     val files = if (detectedFiles.isNotEmpty()) detectedFiles else scanFiles()
                     if (files.isEmpty()) { folderBatchStatus = "لا توجد ملفات SRT/VTT في المجلد"; return@TextButton }
-                    val keys = container.encryptedKeyManager.getApiKeys()
-                    if (keys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
+                    val allKeys = container.encryptedKeyManager.getApiKeys()
+                    if (allKeys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
+                    val keysCount = batchKeysCountText.toIntOrNull()?.coerceIn(1, allKeys.size) ?: minOf(1, allKeys.size)
+                    val keys = allKeys.take(keysCount)
                     val promptText = prompt?.content?.trim().orEmpty().ifBlank {
                         """أنت محلل محتوى عربي وخبير SEO للفيديوهات.
 ستصلك ترجمة/تفريغ SRT/VTT. استخرج كل سؤال/مسألة/إشكال/حكم/فائدة مهمة في النص مع طوابعها الزمنية.
@@ -1747,10 +1751,10 @@ fun ConversationScreen(
                     val modelName = selectedModel.ifBlank { "gemini-2.5-flash" }
                     val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
                     val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, files.size)
-                    val concurrency = batchConcurrencyText.toIntOrNull()?.coerceIn(1, 20) ?: 1
+                    val concurrency = batchConcurrencyText.toIntOrNull()?.coerceIn(1, 50) ?: keys.size
                     val rpm = batchRpmText.toIntOrNull()?.coerceIn(0, 600) ?: 0
                     isFolderBatchRunning = true
-                    folderBatchStatus = "بدأ من ${startIndex + 1}/${files.size} (متزامن=$concurrency، rpm=$rpm)..."
+                    folderBatchStatus = "بدأ من ${startIndex + 1}/${files.size} (مفاتيح=${keys.size}، متزامن=$concurrency، rpm=$rpm)..."
                     coroutineScope.launch {
                         val keyIndex = java.util.concurrent.atomic.AtomicInteger(0)
                         val okCount = java.util.concurrent.atomic.AtomicInteger(0)
