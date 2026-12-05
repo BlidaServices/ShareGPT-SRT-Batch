@@ -20,18 +20,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build release APK
         run: gradle :app:assembleDebug
+      - name: Locate APK
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          echo "APK=$APK" >> $GITHUB_ENV
+          cp "$APK" app-release.apk
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app-release.apk
       - name: Publish release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Latest release APK
-          files: app/build/outputs/apk/release/app-release.apk
+          files: app-release.apk
           make_latest: true
       - name: Notify ntfy
         if: always()
