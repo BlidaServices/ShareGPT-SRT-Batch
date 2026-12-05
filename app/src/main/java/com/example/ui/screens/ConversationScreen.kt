@@ -1764,12 +1764,13 @@ fun ConversationScreen(
                 }
             },
             confirmButton = {
-                TextButton(enabled = !com.example.service.BatchForegroundService.running.get(), onClick = {
+                TextButton(enabled = !isFolderBatchRunning && !isStreaming, onClick = {
                     val files = if (detectedFiles.isNotEmpty()) detectedFiles else scanFiles()
                     if (files.isEmpty()) { folderBatchStatus = "لا توجد ملفات SRT/VTT في المجلد"; return@TextButton }
                     val allKeys = container.encryptedKeyManager.getApiKeys()
                     if (allKeys.isEmpty()) { folderBatchStatus = "لا يوجد مفاتيح"; return@TextButton }
                     val keysCount = batchKeysCountText.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val keys = if (keysCount > 0) allKeys.take(keysCount) else allKeys
                     val promptText = prompt?.content?.trim().orEmpty().ifBlank {
                         """أنت محلل محتوى عربي وخبير SEO للفيديوهات.
 ستصلك ترجمة/تفريغ SRT/VTT. استخرج كل سؤال/مسألة/إشكال/حكم/فائدة مهمة في النص مع طوابعها الزمنية.
@@ -1781,26 +1782,122 @@ fun ConversationScreen(
                     val rpm = batchRpmText.toIntOrNull()?.coerceIn(0, 600) ?: 0
                     val treeUri = folderTreeUri
                     if (treeUri == null) { folderBatchStatus = "اختر مجلدًا أولاً"; return@TextButton }
-                    context.getSharedPreferences("srt_batch_cfg", android.content.Context.MODE_PRIVATE).edit()
-                        .putString("treeUri", treeUri.toString())
-                        .putString("prompt", promptText)
-                        .putString("model", chosenModels.first())
-                        .putString("models", chosenModels.joinToString("\n"))
-                        .putInt("keysCount", keysCount)
-                        .putInt("rpm", rpm)
-                        .putLong("conversationId", conversationId)
-                        .apply()
-                    val intent = android.content.Intent(context, com.example.service.BatchForegroundService::class.java)
-                    androidx.core.content.ContextCompat.startForegroundService(context, intent)
-                    folderBatchStatus = "بدأ في الخلفية (إشعار التقدم سيظهر)."
-                }) { Text("ابدأ (خلفية)") }
+                    val minIntervalMs = if (rpm > 0) (60_000L / rpm) else 0L
+                    isFolderBatchRunning = true
+                    folderBatchStatus = "بدأ..."
+                    coroutineScope.launch {
+                        val keyProgress = "progress_${conversationId}_${treeUri.toString()}"
+                        val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, files.size)
+                        var keyIndex = 0
+                        var nextAllowedAt = 0L
+                        for (i in startIndex until files.size) {
+                            if (!isFolderBatchRunning) { isStreaming = false; currentStreamingChunk = ""; folderBatchStatus = "تم الإيقاف عند ${i}/${files.size}"; return@launch }
+                            val (name, reader) = files[i]
+                            val content = runCatching { reader().take(30000) }.getOrDefault("")
+                            if (content.isBlank()) { prefs.edit().putInt(keyProgress, i + 1).apply(); continue }
+                            val id = name.substringBeforeLast('.')
+                            val userDisplay = "[ملف] $name"
+                            val fullPrompt = promptText + "\n\nاسم الملف: $name\nvideo_id:$id\n\nمحتوى الملف:\n" + content
+
+                            // insert user message
+                            val userMsg = com.example.data.db.Message(conversationId = conversationId, role = "user", content = userDisplay, createdAt = System.currentTimeMillis())
+                            container.database.messageDao().insertMessage(userMsg)
+                            container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
+
+                            isStreaming = true
+                            currentStreamingChunk = ""
+                            streamError = null
+                            var sent = false
+                            var modelIdx = 0
+                            while (!sent && modelIdx < chosenModels.size) {
+                                val modelName = chosenModels[modelIdx]
+                                var tries = 0
+                                var exhausted429 = 0
+                                while (!sent && tries < keys.size) {
+                                    val apiKey = keys[keyIndex % keys.size]; keyIndex++; tries++
+                                    if (minIntervalMs > 0) {
+                                        val now = System.currentTimeMillis()
+                                        val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                        nextAllowedAt = maxOf(now, nextAllowedAt) + minIntervalMs
+                                        if (waitMs > 0) kotlinx.coroutines.delay(waitMs)
+                                    }
+                                    val full = StringBuilder()
+                                    val err = runCatching {
+                                        container.geminiChatService.streamChatResponse(
+                                            apiKey = apiKey,
+                                            modelName = modelName,
+                                            promptSystemInstruction = prompt?.content ?: "",
+                                            history = emptyList(),
+                                            currentUserMessage = fullPrompt
+                                        ).collect { chunk -> full.append(chunk); currentStreamingChunk = full.toString() }
+                                    }.exceptionOrNull()
+                                    if (err == null && full.isNotBlank()) {
+                                        val answer = full.toString()
+                                        container.database.messageDao().insertMessage(com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer, createdAt = System.currentTimeMillis()))
+                                        container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
+                                        // save json file
+                                        runCatching {
+                                            val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                                            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                                            var resultsFolderId: String? = null
+                                            context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                                while (c.moveToNext()) {
+                                                    val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                    val m = if (mIdx >= 0) c.getString(mIdx) else null
+                                                    val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                    if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
+                                                }
+                                            }
+                                            val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                            val targetFolderUri = if (resultsFolderId != null) android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId) else android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results") ?: parentDocUri
+                                            val outName = "$id.json"
+                                            val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
+                                            context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID); val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                while (c.moveToNext()) { val n = if (nIdx >= 0) c.getString(nIdx) else null; val idv = if (idIdx >= 0) c.getString(idIdx) else null; if (n == outName && idv != null) { android.provider.DocumentsContract.deleteDocument(context.contentResolver, android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)); break } }
+                                            }
+                                            val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
+                                            if (outUri != null) context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
+                                        }
+                                        sent = true
+                                        prefs.edit().putInt(keyProgress, i + 1).apply()
+                                        folderBatchStatus = "تم ${i + 1}/${files.size}"
+                                    } else {
+                                        val msg = ((err?.message ?: "") + " " + (err?.cause?.message ?: "")).lowercase()
+                                        val isRate = msg.contains("429") || msg.contains("quota") || msg.contains("resource_exhausted") || msg.contains("rate limit")
+                                        val isBadKey = msg.contains("403") || msg.contains("permission_denied") || msg.contains("api key not valid") || msg.contains("free tier is not available") || msg.contains("api_key_invalid") || msg.contains("leaked")
+                                        val isTemp = msg.contains("503") || msg.contains("overloaded") || msg.contains("unavailable") || msg.contains("timeout")
+                                        val isParse = msg.contains("missingfieldexception") || msg.contains("serialization")
+                                        if (isRate) { exhausted429++; continue }
+                                        if (isBadKey || isParse || isTemp) { continue }
+                                        streamError = err?.message
+                                        break
+                                    }
+                                }
+                                if (!sent && exhausted429 >= keys.size) { modelIdx++; continue }
+                                if (!sent) break
+                            }
+                            currentStreamingChunk = ""
+                            isStreaming = false
+                            if (!sent) { folderBatchStatus = "توقف عند ${name} (${i+1}/${files.size})"; isFolderBatchRunning = false; return@launch }
+                        }
+                        prefs.edit().putInt(keyProgress, files.size).apply()
+                        folderBatchStatus = "اكتمل ${files.size}/${files.size}"
+                        isFolderBatchRunning = false
+                        isStreaming = false
+                        currentStreamingChunk = ""
+                    }
+                }) { Text("ابدأ") }
             },
             dismissButton = {
                 Row {
                     TextButton(onClick = {
-                        val intent = android.content.Intent(context, com.example.service.BatchForegroundService::class.java).apply { action = com.example.service.BatchForegroundService.ACTION_STOP }
-                        context.startService(intent)
-                        folderBatchStatus = "تم طلب الإيقاف"
+                        isFolderBatchRunning = false
+                        isStreaming = false
+                        folderBatchStatus = "تم الإيقاف"
                     }) { Text("إيقاف") }
                     TextButton(onClick = {
                         val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
