@@ -1,6 +1,6 @@
-# Keep data models / Room / reflection-used classes
--keep class com.example.** { *; }
--keepclassmembers class com.example.** { *; }
+# Keep Room entities/DAOs
+-keep class com.example.data.db.** { *; }
+-keepclassmembers class com.example.data.db.** { *; }
 
 # Gemini / Google AI SDK
 -keep class com.google.ai.** { *; }
@@ -14,7 +14,7 @@
 -keep class okio.** { *; }
 
 # Kotlin serialization / coroutines
--keepattributes *Annotation*,InnerClasses,Signature
+-keepattributes *Annotation*,InnerClasses,Signature,EnclosingMethod
 -dontwarn kotlinx.**
 -keep class kotlinx.** { *; }
 
@@ -22,5 +22,6 @@
 -keep class androidx.room.** { *; }
 -dontwarn androidx.room.**
 
-# General
+# Keep enum/classes used by reflection
+-keepclassmembers enum * { *; }
 -dontwarn java.lang.invoke.**
