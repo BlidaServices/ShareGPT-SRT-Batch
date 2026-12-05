@@ -354,20 +354,13 @@ fun DashboardScreen(container: AppContainer) {
                                                     when (info.kind) {
                                                         "rate" -> {
                                                             consecutive429++
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum", model = modelName) } }
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> التالي", model = modelName) } }
                                                             if (consecutive429 >= keys.size) {
-                                                                fullCyclesAll429++
-                                                                consecutive429 = 0
-                                                                if (fullCyclesAll429 >= 2) {
-                                                                    stopAll = true
-                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 (دورتين) على $modelName" }
-                                                                    break
-                                                                }
-                                                                // دورة كاملة 429 -> نعود لأول مفتاح ونكمل (المؤشر بالفعل دار بالمودولو)
-                                                                withContext(Dispatchers.Main) { statusMsg = "كل المفاتيح 429 - إعادة المحاولة من المفتاح الأول..." }
-                                                                continue
+                                                                stopAll = true
+                                                                withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح أعطت 429 على $modelName" }
+                                                                break
                                                             }
-                                                            continue // جرّب المفتاح التالي
+                                                            continue // 429 -> انتقل للمفتاح التالي فورًا (بدون إعادة محاولة)
                                                         }
                                                         "badkey" -> {
                                                             consecutive429 = 0
