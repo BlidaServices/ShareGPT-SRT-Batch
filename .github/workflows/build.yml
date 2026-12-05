@@ -1,4 +1,4 @@
-name: Build debug APK
+name: Build release APK
 
 on:
   push:
@@ -18,20 +18,20 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build debug APK
+      - name: Build release APK
         run: gradle :app:assembleDebug
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: app-release
+          path: app/build/outputs/apk/release/app-release.apk
       - name: Publish release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Latest debug APK
-          files: app/build/outputs/apk/debug/app-debug.apk
+          name: Latest release APK
+          files: app/build/outputs/apk/release/app-release.apk
           make_latest: true
       - name: Notify ntfy
         if: always()
@@ -40,7 +40,7 @@ jobs:
         run: |
           if [ -z "$NTFY_TOPIC" ]; then echo "no NTFY_TOPIC"; exit 0; fi
           STATUS="${{ job.status }}"
-          URL="https://github.com/${{ github.repository }}/releases/download/latest/app-debug.apk"
+          URL="https://github.com/${{ github.repository }}/releases/download/latest/app-release.apk"
           if [ "$STATUS" = "success" ]; then
             curl -s -d "SUCCESS: ShareGPT APK ready $URL" "https://ntfy.sh/$NTFY_TOPIC" || true
           else

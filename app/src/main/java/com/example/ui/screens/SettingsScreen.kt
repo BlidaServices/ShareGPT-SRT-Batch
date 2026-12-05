@@ -643,6 +643,49 @@ fun SettingsScreen(
                 OutlinedTextField(value = ghToken, onValueChange = { ghToken = it }, label = { Text("GitHub Token") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(onClick = { container.encryptedKeyManager.saveGithubSync(ghToken, ghRepo, ghPath); modelRefreshFeedback = "GitHub sync saved" }, shape = RoundedCornerShape(16.dp)) { Text("Save GitHub Sync") }
+
+                Spacer(modifier = Modifier.height(18.dp))
+                Text("Config URL (GitHub raw JSON)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
+                var configUrl by remember { mutableStateOf(container.encryptedKeyManager.getConfigUrl()) }
+                OutlinedTextField(value = configUrl, onValueChange = { configUrl = it }, label = { Text("https://raw.githubusercontent.com/.../config.json") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { container.encryptedKeyManager.saveConfigUrl(configUrl); modelRefreshFeedback = "Config URL saved" }, shape = RoundedCornerShape(16.dp)) { Text("Save URL") }
+                    OutlinedButton(onClick = {
+                        coroutineScope.launch {
+                            try {
+                                modelRefreshFeedback = "Loading config..."
+                                val url = configUrl.trim()
+                                val req = okhttp3.Request.Builder().url(url).get().build()
+                                val client = okhttp3.OkHttpClient()
+                                val body = client.newCall(req).execute().use { it.body?.string() ?: "" }
+                                val j = org.json.JSONObject(body)
+                                val keysArr = j.optJSONArray("keys")
+                                if (keysArr != null) {
+                                    val keys = (0 until keysArr.length()).map { keysArr.optString(it).trim() }.filter { it.isNotBlank() }
+                                    if (keys.isNotEmpty()) container.encryptedKeyManager.saveApiKeys(keys)
+                                }
+                                val prompt = j.optString("prompt", "")
+                                if (prompt.isNotBlank()) context.getSharedPreferences("srt_batch_cfg", android.content.Context.MODE_PRIVATE).edit().putString("prompt", prompt).apply()
+                                val model = j.optString("model", "")
+                                if (model.isNotBlank()) container.userPreferencesRepository.setDefaultModel(model)
+                                val models = j.optJSONArray("models")
+                                if (models != null) {
+                                    val names = (0 until models.length()).map { models.optString(it).trim() }.filter { it.isNotBlank() }
+                                    if (names.isNotEmpty()) {
+                                        val now = System.currentTimeMillis()
+                                        container.database.cachedModelDao().replaceModels(names.map { com.example.data.db.CachedModel(name = it, fetchedAt = now) })
+                                    }
+                                }
+                                container.encryptedKeyManager.saveConfigUrl(url)
+                                modelRefreshFeedback = "Config loaded"
+                            } catch (e: Exception) {
+                                modelRefreshFeedback = "Config error: ${e.message?.take(120)}"
+                            }
+                        }
+                    }, shape = RoundedCornerShape(16.dp)) { Text("Load config") }
+                }
             }
 
             // ==========================================

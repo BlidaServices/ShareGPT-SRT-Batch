@@ -30,6 +30,7 @@ class EncryptedKeyManager(context: Context) {
         private const val KEY_GITHUB_TOKEN = "github_token"
         private const val KEY_GITHUB_REPO = "github_repo"
         private const val KEY_GITHUB_PATH = "github_path"
+        private const val KEY_CONFIG_URL = "config_url"
     }
 
     fun getGithubToken(): String = sharedPreferences.getString(KEY_GITHUB_TOKEN, "") ?: ""
@@ -42,6 +43,9 @@ class EncryptedKeyManager(context: Context) {
             .putString(KEY_GITHUB_PATH, path.trim().ifBlank { "done_ids.json" })
             .apply()
     }
+
+    fun getConfigUrl(): String = sharedPreferences.getString(KEY_CONFIG_URL, "") ?: ""
+    fun saveConfigUrl(url: String) { sharedPreferences.edit().putString(KEY_CONFIG_URL, url.trim()).apply() }
 
     fun getApiKeys(): List<String> {
         val multi = sharedPreferences.getString(KEY_GEMINI_API_KEYS, null)
