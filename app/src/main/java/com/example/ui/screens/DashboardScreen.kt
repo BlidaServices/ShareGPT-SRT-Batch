@@ -98,7 +98,7 @@ fun DashboardScreen(container: AppContainer) {
 - timestamps من النص إن وجدت.
 - لا تضف أي نص خارج JSON.""" 
     var promptText by remember { mutableStateOf(cfg.getString("prompt", null) ?: defaultPrompt) }
-    var rpmText by remember { mutableStateOf(cfg.getInt("rpm", 10).toString()) }
+    var rpmText by remember { mutableStateOf("0") }
     var showModels by remember { mutableStateOf(false) }
     var showKeys by remember { mutableStateOf(false) }
     var showPrompt by remember { mutableStateOf(false) }
@@ -226,7 +226,7 @@ fun DashboardScreen(container: AppContainer) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("التحكم", fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM") }, modifier = Modifier.width(110.dp), singleLine = true)
+                            OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM (0=بدون)") }, modifier = Modifier.width(130.dp), singleLine = true)
                             val keysLabel = when {
                                 selectedKeyIdxs.isEmpty() -> "المفاتيح: الكل (${allKeys.size})"
                                 else -> "المفاتيح: ${selectedKeyIdxs.size}/${allKeys.size}"
