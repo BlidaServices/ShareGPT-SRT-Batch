@@ -22,7 +22,9 @@ jobs:
         run: gradle :app:assembleDebug
       - name: Locate APK
         run: |
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          find app/build/outputs -name "*.apk" || true
+          APK=$(find app/build/outputs -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then echo "NO APK FOUND"; exit 1; fi
           echo "APK=$APK" >> $GITHUB_ENV
           cp "$APK" app-release.apk
       - name: Upload artifact
