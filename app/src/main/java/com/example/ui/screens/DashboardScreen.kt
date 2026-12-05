@@ -10,21 +10,25 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
+import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.*
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.di.AppContainer
-import com.example.data.db.Message
-import com.example.data.remote.ModelFamily
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -36,10 +40,39 @@ data class FileRow(
     val name: String,
     val id: String,
     val uri: Uri,
-    val status: String = "pending", // pending,running,ok,error,429
+    val status: String = "pending", // pending,running,ok,error,rate,quota
     val code: String = "",
+    val detail: String = "",
     val model: String = ""
 )
+
+private data class ErrInfo(val code: String, val kind: String, val short: String)
+
+private fun classifyError(err: Throwable?): ErrInfo {
+    val raw = ((err?.message ?: "") + " | " + (err?.cause?.message ?: "")).trim()
+    val m = raw.lowercase()
+    val code = Regex("""\b(400|401|403|404|429|500|503)\b""").find(m)?.groupValues?.get(1) ?: ""
+    val isRate = code == "429" || m.contains("resource_exhausted") || m.contains("too many requests") || m.contains("rate limit") || m.contains("quota exceeded") || m.contains("generate_content_free_tier")
+    val isBadKey = code == "401" || code == "403" || m.contains("api key not valid") || m.contains("api_key_invalid") || m.contains("permission_denied") || m.contains("leaked") || m.contains("api key expired")
+    val isNotFound = code == "404" || m.contains("not found") || m.contains("is not supported")
+    val isServer = code == "500" || code == "503" || m.contains("unavailable") || m.contains("overloaded") || m.contains("internal")
+    val kind = when {
+        isRate && !isBadKey -> "rate"
+        isBadKey -> "badkey"
+        isNotFound -> "notfound"
+        isServer -> "server"
+        else -> "error"
+    }
+    val short = when (kind) {
+        "rate" -> "429"
+        "badkey" -> "403"
+        "notfound" -> "404"
+        "server" -> code.ifBlank { "5xx" }
+        else -> code.ifBlank { "ERR" }
+    }
+    val detail = raw.take(120)
+    return ErrInfo(short, kind, detail)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,12 +86,28 @@ fun DashboardScreen(container: AppContainer) {
     var folderName by remember { mutableStateOf(folderUri?.lastPathSegment?.substringAfterLast(':') ?: "") }
     var rows by remember { mutableStateOf(listOf<FileRow>()) }
     var running by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf("") }
-    var promptText by remember { mutableStateOf(cfg.getString("prompt", "") ?: "") }
+    var statusMsg by remember { mutableStateOf("جاهز") }
+    val defaultPrompt = """أنت محلل محتوى تعليمي/دعوي. ستصلك تفريغ (SRT/VTT) لمقطع.
+أخرج JSON فقط بالشكل:
+{"items":[{"question":"...","answer_hint":"...","timestamps":["00:00:00"],"type":"...","l2":"...","seo_questions":["..."]}]}
+قواعد:
+- استخرج 5-10 أسئلة تغطي المحتوى.
+- نوّع الأسئلة: استفهامية/غير استفهامية، قصيرة/طويلة، سهلة/صعبة، مباشرة/غير مباشرة.
+- لكل سؤال اكتب 30-50 صيغة SEO مختلفة في seo_questions (تنويعات كلمات/ترتيب/لهجة/طول) بدون تكرار.
+- answer_hint موجز ودقيق ومبني على المقطع فقط.
+- timestamps من النص إن وجدت.
+- لا تضف أي نص خارج JSON.""" 
+    var promptText by remember { mutableStateOf(cfg.getString("prompt", null) ?: defaultPrompt) }
     var rpmText by remember { mutableStateOf(cfg.getInt("rpm", 10).toString()) }
-    var keysCountText by remember { mutableStateOf(cfg.getInt("keysCount", 0).toString()) }
     var showModels by remember { mutableStateOf(false) }
-    var stopFlag by remember { mutableStateOf(false) }
+    var showKeys by remember { mutableStateOf(false) }
+    var showPrompt by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    val stopFlag = remember { AtomicBoolean(false) }
+
+    val allKeys = remember { mutableStateListOf<String>() }
+    LaunchedEffect(Unit) { allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }
+    var selectedKeyIdxs by remember { mutableStateOf(setOf<Int>()) }
 
     val cachedModels by container.database.cachedModelDao().getAllCachedModels().collectAsState(initial = emptyList())
     val defaultModel by container.userPreferencesRepository.defaultModelFlow.collectAsState(initial = "")
@@ -89,10 +138,10 @@ fun DashboardScreen(container: AppContainer) {
                 val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                 if (id != null && name != null && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (ext in listOf("srt","vtt","txt")) {
+                    if (ext in listOf("srt", "vtt", "txt")) {
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
                         val vid = name.substringBeforeLast('.').let { if (it.endsWith(".ar-orig")) it.removeSuffix(".ar-orig") else it }
-                        items.add(FileRow(name=name, id=vid, uri=fileUri))
+                        items.add(FileRow(name = name, id = vid, uri = fileUri))
                     }
                 }
             }
@@ -106,169 +155,252 @@ fun DashboardScreen(container: AppContainer) {
 
     val total = rows.size
     val done = rows.count { it.status == "ok" }
-    val failed = rows.count { it.status == "error" }
+    val errCount = rows.count { it.status == "error" || it.status == "badkey" || it.status == "notfound" }
+    val rateCount = rows.count { it.status == "rate" }
     val runningCount = rows.count { it.status == "running" }
-    val remaining = total - done
+    val remaining = (total - done).coerceAtLeast(0)
 
-    var showSettings by remember { mutableStateOf(false) }
     if (showSettings) {
-        androidx.compose.ui.window.Dialog(onDismissRequest = { showSettings = false }) {
-            Surface(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(16.dp)) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = {
+            showSettings = false
+            allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys())
+        }) {
+            Surface(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface) {
                 Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { showSettings = false }) { Text("إغلاق") }
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("الإعدادات", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = { showSettings = false; allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }) { Text("إغلاق") }
                     }
                     Box(Modifier.fillMaxSize()) { SettingsScreen(container = container) }
                 }
             }
         }
     }
-    Scaffold(topBar = { TopAppBar(title = { Text("SRT QA Dashboard") }, actions = { TextButton(onClick={ showSettings=true }) { Text("الإعدادات") } }) }) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = { folderPicker.launch(null) }, enabled = !running) { Text("اختيار مجلد") }
-                Button(onClick = {
-                    rows = scanFiles()
-                    statusMsg = "تم اكتشاف ${rows.size} ملف"
-                }, enabled = !running) { Text("فحص") }
-                Text(folderName.ifBlank { "لم يتم اختيار مجلد" }, fontSize = 12.sp)
-            }
 
-            OutlinedTextField(value = promptText, onValueChange = { promptText = it; cfg.edit().putString("prompt", it).apply() }, label = { Text("البرومبت") }, modifier = Modifier.fillMaxWidth().height(120.dp), maxLines = 6)
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = keysCountText, onValueChange = { keysCountText = it.filter(Char::isDigit).take(3) }, label = { Text("عدد المفاتيح (0=الكل)") }, modifier = Modifier.weight(1f), singleLine = true)
-                OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM") }, modifier = Modifier.weight(1f), singleLine = true)
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { showModels = !showModels }) { Text(if (showModels) "إخفاء النماذج" else "اختيار النماذج") }
-                val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "${selectedModels.size} نماذج"
-                Text(mlabel, fontSize = 12.sp)
-            }
-            if (showModels) {
-                val modelNames = if (cachedModels.isEmpty()) listOf("gemini-2.5-flash","gemini-2.5-pro") else cachedModels.map { it.name }
-                Column(Modifier.height(140.dp).verticalScroll(rememberScrollState())) {
-                    modelNames.take(100).forEach { mn ->
-                        val checked = mn in selectedModels
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = checked, onCheckedChange = { on -> selectedModels = if (on) selectedModels + mn else selectedModels - mn })
-                            Text(mn, fontSize = 12.sp)
+    val cs = MaterialTheme.colorScheme
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Column { Text("SRT QA", fontWeight = FontWeight.Bold); Text("لوحة المعالجة", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant) } },
+                actions = { IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, contentDescription = "الإعدادات") } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = cs.surface)
+            )
+        },
+        containerColor = cs.background
+    ) { pad ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(pad).padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("📁", fontSize = 20.sp)
+                            Column(Modifier.weight(1f)) {
+                                Text(folderName.ifBlank { "لم يتم اختيار مجلد" }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(if (total > 0) "$total ملف" else "اختر مجلد SRT/VTT ثم افحص", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { folderPicker.launch(null) }, enabled = !running) { Text("اختيار المجلد") }
+                            Button(onClick = { rows = scanFiles(); statusMsg = "تم اكتشاف ${rows.size} ملف" }, enabled = !running && folderUri != null) { Text("فحص") }
                         }
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = {
-                    if (rows.isEmpty()) { statusMsg = "افحص المجلد أولاً"; return@Button }
-                    val allKeys = container.encryptedKeyManager.getApiKeys()
-                    if (allKeys.isEmpty()) { statusMsg = "لا توجد مفاتيح"; return@Button }
-                    val keysN = keysCountText.toIntOrNull()?.let { if (it <= 0) allKeys.size else it.coerceAtMost(allKeys.size) } ?: allKeys.size
-                    val keys = allKeys.take(keysN)
-                    val models = if (selectedModels.isNotEmpty()) selectedModels.toList() else listOf(defaultModel.ifBlank { "gemini-2.5-flash" })
-                    val rpm = rpmText.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                    val minInterval = if (rpm > 0) 60_000L / rpm else 0L
-                    val tree = folderUri ?: return@Button
-                    stopFlag = false
-                    running = true
-                    statusMsg = "بدأ..."
-                    val keyProgress = "progress_dashboard_${tree}"
-                    val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
-                    scope.launch {
-                        val keyIndex = AtomicInteger(0)
-                        val doneCount = AtomicInteger(0)
-                        val sem = Semaphore(max(1, keys.size))
-                        val rateMutex = Mutex()
-                        var nextAllowedAt = 0L
-                        val jobs = rows.indices.drop(startIndex).map { idx ->
-                            async(Dispatchers.IO) {
-                                sem.acquire()
-                                try {
-                                    if (stopFlag) return@async
-                                    updateRow(idx) { it.copy(status = "running") }
-                                    val row = rows[idx]
-                                    val content = runCatching { context.contentResolver.openInputStream(row.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
-                                    if (content.isBlank()) { updateRow(idx) { it.copy(status="error", code="EMPTY") }; doneCount.incrementAndGet(); return@async }
-                                    val fullPrompt = promptText + "\n\nاسم الملف: ${row.name}\nvideo_id:${row.id}\n\nمحتوى الملف:\n" + content
-                                    var sent = false
-                                    var modelIdx = 0
-                                    while (!sent && modelIdx < models.size && !stopFlag) {
-                                        val modelName = models[modelIdx]
-                                        var tries = 0
-                                        var exhausted429 = 0
-                                        while (!sent && tries < keys.size && !stopFlag) {
-                                            val apiKey = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
-                                            tries++
-                                            if (minInterval > 0) {
-                                                rateMutex.lock()
-                                                try {
-                                                    val now = System.currentTimeMillis()
-                                                    val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                    nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
-                                                    if (waitMs > 0) delay(waitMs)
-                                                } finally { rateMutex.unlock() }
-                                            }
-                                            updateRow(idx) { it.copy(status="running", model=modelName) }
-                                            val full = StringBuilder()
-                                            val err = runCatching {
-                                                container.geminiChatService.streamChatResponse(apiKey = apiKey, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
-                                                    .collect { chunk -> full.append(chunk) }
-                                            }.exceptionOrNull()
-                                            if (err == null && full.isNotBlank()) {
-                                                val answer = full.toString()
-                                                saveResultJson(context, tree, row.id, answer)
-                                                updateRow(idx) { it.copy(status="ok", code="200", model=modelName) }
-                                                val d = doneCount.incrementAndGet()
-                                                prefs.edit().putInt(keyProgress, startIndex + d).apply()
-                                                sent = true
-                                            } else {
-                                                val msg = ((err?.message ?: "") + " " + (err?.cause?.message ?: "")).lowercase()
-                                                when {
-                                                    msg.contains("429") || msg.contains("quota") || msg.contains("resource_exhausted") || msg.contains("rate limit") -> { updateRow(idx) { it.copy(status="429", code="429", model=modelName) }; exhausted429++; }
-                                                    msg.contains("403") || msg.contains("permission_denied") || msg.contains("api key not valid") || msg.contains("api_key_invalid") || msg.contains("free tier is not available") -> { updateRow(idx) { it.copy(status="error", code="403", model=modelName) }; }
-                                                    msg.contains("503") || msg.contains("overloaded") -> { updateRow(idx) { it.copy(status="429", code="503", model=modelName) }; }
-                                                    else -> { updateRow(idx) { it.copy(status="error", code="ERR", model=modelName) }; break }
-                                                }
-                                            }
-                                        }
-                                        if (!sent && exhausted429 >= keys.size) { modelIdx++; continue } // move to next model
-                                        if (!sent) break
-                                    }
-                                    if (!sent) updateRow(idx) { r -> if (r.status=="running") r.copy(status="error", code="FAIL") else r }
-                                } finally { sem.release() }
-                            }
-                        }
-                        jobs.awaitAll()
-                        running = false
-                        statusMsg = if (stopFlag) "تم الإيقاف" else "اكتمل"
-                    }
-                }, enabled = !running) { Text("ابدأ") }
-                OutlinedButton(onClick = { stopFlag = true; running = false }, enabled = running) { Text("إيقاف") }
-                OutlinedButton(onClick = { prefs.edit().remove("progress_dashboard_${folderUri}").apply(); statusMsg="تم تصفير التقدم" }, enabled = !running) { Text("تصفير") }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatCard("الكل", total, cs.primary, Modifier.weight(1f))
+                    StatCard("ناجح", done, cs.tertiary, Modifier.weight(1f))
+                    StatCard("شغال", runningCount, cs.secondary, Modifier.weight(1f))
+                    StatCard("خطأ", errCount, cs.error, Modifier.weight(1f))
+                    StatCard("باقي", remaining, cs.outline, Modifier.weight(1f))
+                }
             }
 
-            // counters
-            Card { Row(Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Stat("الكل", total, Color.Gray); Stat("ناجح", done, Color(0xFF2E7D32)); Stat("شغال", runningCount, Color(0xFF1976D2)); Stat("فشل", failed, Color(0xFFC62828)); Stat("باقي", remaining, Color(0xFFEF6C00))
-            }}
-            Text(statusMsg, fontSize = 12.sp)
-
-            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                itemsIndexed(rows) { index, row ->
-                    val bg = when(row.status) {
-                        "ok" -> Color(0xFFE8F5E9)
-                        "error" -> Color(0xFFFFEBEE)
-                        "429" -> Color(0xFFFFF3E0)
-                        "running" -> Color(0xFFE3F2FD)
-                        else -> Color(0xFFF5F5F5)
-                    }
-                    Row(Modifier.fillMaxWidth().background(bg, RoundedCornerShape(8.dp)).padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("${index+1}", modifier = Modifier.width(36.dp), fontSize = 12.sp)
-                        Column(Modifier.weight(1f)) {
-                            Text(row.id, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Text("${row.status} ${row.code} ${row.model}", fontSize = 11.sp, color = Color.DarkGray)
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("التحكم", fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM") }, modifier = Modifier.width(110.dp), singleLine = true)
+                            val keysLabel = when {
+                                selectedKeyIdxs.isEmpty() -> "المفاتيح: الكل (${allKeys.size})"
+                                else -> "المفاتيح: ${selectedKeyIdxs.size}/${allKeys.size}"
+                            }
+                            OutlinedButton(onClick = { showKeys = !showKeys; showModels = false }) { Text(keysLabel, maxLines = 1) }
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
+                            OutlinedButton(onClick = { showModels = !showModels; showKeys = false }) { Text(mlabel, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            TextButton(onClick = { showPrompt = !showPrompt }) { Text(if (showPrompt) "إخفاء البرومبت" else "البرومبت") }
+                        }
+
+                        if (showKeys) {
+                            Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainer), shape = RoundedCornerShape(12.dp)) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = { selectedKeyIdxs = allKeys.indices.toSet() }) { Text("تحديد الكل") }
+                                        TextButton(onClick = { selectedKeyIdxs = emptySet() }) { Text("إلغاء التحديد (الكل)") }
+                                    }
+                                    if (allKeys.isEmpty()) Text("لا توجد مفاتيح. أضفها من الإعدادات.", color = cs.error, style = MaterialTheme.typography.bodySmall)
+                                    Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                                        allKeys.forEachIndexed { i, k ->
+                                            val checked = i in selectedKeyIdxs
+                                            val masked = k.take(6) + "..." + k.takeLast(4)
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                                Checkbox(checked = checked, onCheckedChange = { on -> selectedKeyIdxs = if (on) selectedKeyIdxs + i else selectedKeyIdxs - i })
+                                                Text("${i + 1}. $masked", style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        }
+                                    }
+                                    Text("ملاحظة: بدون تحديد = يستخدم كل المفاتيح.", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                                }
+                            }
+                        }
+
+                        if (showModels) {
+                            val modelNames = (if (cachedModels.isEmpty()) listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash") else cachedModels.map { it.name }).distinct()
+                            Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainer), shape = RoundedCornerShape(12.dp)) {
+                                Column(Modifier.padding(10.dp).heightIn(max = 200.dp).verticalScroll(rememberScrollState())) {
+                                    modelNames.forEach { mn ->
+                                        val checked = mn in selectedModels
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(checked = checked, onCheckedChange = { on -> selectedModels = if (on) selectedModels + mn else selectedModels - mn })
+                                            Text(mn, style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showPrompt) {
+                            OutlinedTextField(value = promptText, onValueChange = { promptText = it; cfg.edit().putString("prompt", it).apply() }, label = { Text("البرومبت") }, modifier = Modifier.fillMaxWidth().height(160.dp), maxLines = 10)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                if (rows.isEmpty()) { statusMsg = "افحص المجلد أولاً"; return@Button }
+                                val keys = if (selectedKeyIdxs.isEmpty()) allKeys.toList() else selectedKeyIdxs.sorted().mapNotNull { allKeys.getOrNull(it) }
+                                if (keys.isEmpty()) { statusMsg = "لا توجد مفاتيح"; return@Button }
+                                val models = if (selectedModels.isNotEmpty()) selectedModels.toList() else listOf(defaultModel.ifBlank { "gemini-2.5-flash" })
+                                val rpm = rpmText.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                                val minInterval = if (rpm > 0) 60_000L / rpm else 0L
+                                val tree = folderUri ?: return@Button
+                                stopFlag.set(false)
+                                running = true
+                                statusMsg = "جارٍ المعالجة..."
+                                val keyProgress = "progress_dashboard_${tree}"
+                                val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
+                                scope.launch {
+                                    val keyIndex = AtomicInteger(0)
+                                    val doneCount = AtomicInteger(0)
+                                    val sem = Semaphore(max(1, keys.size))
+                                    val rateMutex = Mutex()
+                                    var nextAllowedAt = 0L
+                                    val jobs = rows.indices.drop(startIndex).map { idx ->
+                                        async(Dispatchers.IO) {
+                                            sem.acquire()
+                                            try {
+                                                if (stopFlag.get()) return@async
+                                                val row = rows[idx]
+                                                if (row.status == "ok") { doneCount.incrementAndGet(); return@async }
+                                                updateRow(idx) { it.copy(status = "running", code = "...", detail = "") }
+                                                val content = runCatching { context.contentResolver.openInputStream(row.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
+                                                if (content.isBlank()) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") }; return@async }
+                                                val fullPrompt = promptText + "\n\nاسم الملف: ${row.name}\nvideo_id:${row.id}\n\nمحتوى الملف:\n" + content
+                                                var sent = false
+                                                var modelIdx = 0
+                                                while (!sent && modelIdx < models.size && !stopFlag.get()) {
+                                                    val modelName = models[modelIdx]
+                                                    var tries = 0
+                                                    var exhausted429 = 0
+                                                    while (!sent && tries < keys.size && !stopFlag.get()) {
+                                                        val apiKey = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
+                                                        tries++
+                                                        if (minInterval > 0) {
+                                                            rateMutex.lock()
+                                                            try {
+                                                                val now = System.currentTimeMillis()
+                                                                val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                                nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
+                                                                if (waitMs > 0) delay(waitMs)
+                                                            } finally { rateMutex.unlock() }
+                                                        }
+                                                        updateRow(idx) { it.copy(status = "running", code = "...", model = modelName) }
+                                                        val full = StringBuilder()
+                                                        val err = runCatching {
+                                                            container.geminiChatService.streamChatResponse(apiKey = apiKey, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
+                                                                .collect { chunk -> full.append(chunk) }
+                                                        }.exceptionOrNull()
+                                                        if (err == null && full.isNotBlank()) {
+                                                            val answer = full.toString()
+                                                            saveResultJson(context, tree, row.id, answer)
+                                                            updateRow(idx) { it.copy(status = "ok", code = "200", detail = "تم", model = modelName) }
+                                                            val d = doneCount.incrementAndGet()
+                                                            prefs.edit().putInt(keyProgress, startIndex + d).apply()
+                                                            sent = true
+                                                        } else {
+                                                            val info = classifyError(err ?: RuntimeException("empty response"))
+                                                            when (info.kind) {
+                                                                "rate" -> { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = info.short, model = modelName) }; exhausted429++ }
+                                                                "badkey" -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح/صلاحية", model = modelName) } }
+                                                                "notfound" -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) }; break }
+                                                                "server" -> { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خادم", model = modelName) } }
+                                                                else -> { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short, model = modelName) }; break }
+                                                            }
+                                                        }
+                                                    }
+                                                    if (!sent && exhausted429 >= keys.size) { modelIdx++; continue }
+                                                    if (!sent) break
+                                                }
+                                                if (!sent && !stopFlag.get()) updateRow(idx) { r -> if (r.status == "ok") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) }
+                                            } finally { sem.release() }
+                                        }
+                                    }
+                                    jobs.awaitAll()
+                                    running = false
+                                    statusMsg = if (stopFlag.get()) "تم الإيقاف" else "اكتمل"
+                                }
+                            }, enabled = !running, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Filled.PlayArrow, null); Spacer(Modifier.width(6.dp)); Text("بدء")
+                            }
+                            FilledTonalButton(onClick = { stopFlag.set(true); running = false; statusMsg = "تم الإيقاف" }, enabled = running) {
+                                Icon(Icons.Filled.Stop, null); Spacer(Modifier.width(6.dp)); Text("إيقاف")
+                            }
+                            OutlinedButton(onClick = { prefs.edit().remove("progress_dashboard_${folderUri}").apply(); rows = rows.map { it.copy(status = "pending", code = "", detail = "", model = "") }; statusMsg = "تم تصفير التقدم" }, enabled = !running) { Text("تصفير") }
+                        }
+                        Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    }
+                }
+            }
+            item {
+                Text("الملفات", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+            }
+
+            itemsIndexed(rows, key = { _, r -> r.name }) { index, row ->
+                val (bg, fg, label) = when (row.status) {
+                    "ok" -> Triple(cs.tertiaryContainer, cs.onTertiaryContainer, "ناجح")
+                    "running" -> Triple(cs.secondaryContainer, cs.onSecondaryContainer, "جارٍ")
+                    "rate" -> Triple(cs.errorContainer.copy(alpha = 0.7f), cs.onErrorContainer, "حد/429")
+                    "error", "badkey", "notfound" -> Triple(cs.errorContainer, cs.onErrorContainer, "خطأ")
+                    else -> Triple(cs.surfaceContainerHigh, cs.onSurfaceVariant, "انتظار")
+                }
+                Card(colors = CardDefaults.cardColors(containerColor = bg), shape = RoundedCornerShape(14.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(28.dp).clip(CircleShape).background(fg.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+                            Text("${index + 1}", style = MaterialTheme.typography.labelSmall, color = fg, fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(row.id, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, color = fg)
+                            val sub = listOf(label, row.code.takeIf { it.isNotBlank() }, row.model.takeIf { it.isNotBlank() }, row.detail.takeIf { it.isNotBlank() }).filterNotNull().joinToString(" · ")
+                            Text(sub, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.85f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        StatusDot(row.status, cs)
                     }
                 }
             }
@@ -276,7 +408,28 @@ fun DashboardScreen(container: AppContainer) {
     }
 }
 
-@Composable private fun Stat(label:String, value:Int, color:Color){ Column(horizontalAlignment = Alignment.CenterHorizontally){ Text("$value", color=color, fontWeight=FontWeight.Bold); Text(label, fontSize=11.sp) } }
+@Composable
+private fun StatusDot(status: String, cs: ColorScheme) {
+    val color = when (status) {
+        "ok" -> cs.tertiary
+        "running" -> cs.secondary
+        "rate" -> cs.error.copy(alpha = 0.8f)
+        "error", "badkey", "notfound" -> cs.error
+        else -> cs.outline
+    }
+    Box(Modifier.size(10.dp).clip(CircleShape).background(color))
+}
+
+@Composable
+private fun StatCard(label: String, value: Int, color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
+    val cs = MaterialTheme.colorScheme
+    Card(modifier = modifier, colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow), shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("$value", fontWeight = FontWeight.Bold, color = color, fontSize = 18.sp)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+        }
+    }
+}
 
 fun saveResultJson(context: android.content.Context, treeUri: Uri, id: String, answer: String) {
     runCatching {
