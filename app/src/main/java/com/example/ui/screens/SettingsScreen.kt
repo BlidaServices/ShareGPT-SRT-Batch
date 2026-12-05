@@ -114,8 +114,7 @@ fun SettingsScreen(
     var selectedModelFamily by remember { mutableStateOf("Flash") }
 
     // API Key states
-    var apiKeyInput by remember { mutableStateOf(container.encryptedKeyManager.getApiKeys().joinToString("
-")) }
+    var apiKeyInput by remember { mutableStateOf(container.encryptedKeyManager.getApiKeys().joinToString("\n")) }
     var isPasswordVisible by remember { mutableStateOf(false) }
     var isVerifyingKey by remember { mutableStateOf(false) }
     var isFilteringKeys by remember { mutableStateOf(false) }
