@@ -27,6 +27,20 @@ class EncryptedKeyManager(context: Context) {
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
         private const val KEY_GEMINI_API_KEYS = "gemini_api_keys"
         private const val KEY_IS_VERIFIED = "gemini_api_key_verified"
+        private const val KEY_GITHUB_TOKEN = "github_token"
+        private const val KEY_GITHUB_REPO = "github_repo"
+        private const val KEY_GITHUB_PATH = "github_path"
+    }
+
+    fun getGithubToken(): String = sharedPreferences.getString(KEY_GITHUB_TOKEN, "") ?: ""
+    fun getGithubRepo(): String = sharedPreferences.getString(KEY_GITHUB_REPO, "BlidaServices/srt-qa-progress") ?: "BlidaServices/srt-qa-progress"
+    fun getGithubPath(): String = sharedPreferences.getString(KEY_GITHUB_PATH, "done_ids.json") ?: "done_ids.json"
+    fun saveGithubSync(token: String, repo: String, path: String) {
+        sharedPreferences.edit()
+            .putString(KEY_GITHUB_TOKEN, token.trim())
+            .putString(KEY_GITHUB_REPO, repo.trim().ifBlank { "BlidaServices/srt-qa-progress" })
+            .putString(KEY_GITHUB_PATH, path.trim().ifBlank { "done_ids.json" })
+            .apply()
     }
 
     fun getApiKeys(): List<String> {

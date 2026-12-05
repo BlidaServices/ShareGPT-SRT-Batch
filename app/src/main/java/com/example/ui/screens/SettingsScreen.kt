@@ -117,6 +117,7 @@ fun SettingsScreen(
     var apiKeyInput by remember { mutableStateOf(container.encryptedKeyManager.getApiKey() ?: "") }
     var isPasswordVisible by remember { mutableStateOf(false) }
     var isVerifyingKey by remember { mutableStateOf(false) }
+    var isFilteringKeys by remember { mutableStateOf(false) }
     var keyValidationMessage by remember { mutableStateOf<String?>(null) }
     var isKeyValidSuccess by remember { mutableStateOf<Boolean?>(null) }
 
@@ -628,6 +629,20 @@ fun SettingsScreen(
                         color = if (feedback.startsWith("Updated")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                     )
                 }
+
+                Spacer(modifier = Modifier.height(18.dp))
+                Text("GitHub Sync (IDs only)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
+                var ghToken by remember { mutableStateOf(container.encryptedKeyManager.getGithubToken()) }
+                var ghRepo by remember { mutableStateOf(container.encryptedKeyManager.getGithubRepo()) }
+                var ghPath by remember { mutableStateOf(container.encryptedKeyManager.getGithubPath()) }
+                OutlinedTextField(value = ghRepo, onValueChange = { ghRepo = it }, label = { Text("Repo (owner/name)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(value = ghPath, onValueChange = { ghPath = it }, label = { Text("Path (done_ids.json)") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(value = ghToken, onValueChange = { ghToken = it }, label = { Text("GitHub Token") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(onClick = { container.encryptedKeyManager.saveGithubSync(ghToken, ghRepo, ghPath); modelRefreshFeedback = "GitHub sync saved" }, shape = RoundedCornerShape(16.dp)) { Text("Save GitHub Sync") }
             }
 
             // ==========================================

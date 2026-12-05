@@ -134,18 +134,22 @@ class BatchForegroundService : Service() {
                                 val answer = full.toString()
                                 container.database.messageDao().insertMessage(Message(conversationId = conversationId, role = "model", content = answer))
                                 saveResultJson(treeUri, id, answer)
+                                syncDoneIdToGithub(id)
                                 okCount.incrementAndGet(); sent = true
                                 val d = doneCount.incrementAndGet(); lastDone.set(startIndex + d)
                                 prefs.edit().putInt(progressKey, startIndex + d).apply()
                                 updateNotification("تم ${startIndex + d}/$total", startIndex + d, total)
                             } else {
-                                val msg = err?.message ?: "empty"
-                                if (msg.contains("429") || msg.contains("quota", true) || msg.contains("Resource", true) || msg.contains("rate", true)) {
-                                    modelExhausted429++
-                                    continue
-                                }
-                                if (msg.contains("503") || msg.contains("overloaded", true)) continue
-                                container.database.messageDao().insertMessage(Message(conversationId = conversationId, role = "model", content = "خطأ: $msg"))
+                                val msg = (err?.message ?: "empty") + " " + (err?.cause?.message ?: "")
+                                val lower = msg.lowercase()
+                                val isRate = lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("rate limit") || lower.contains("too many requests")
+                                val isBadKey = lower.contains("403") || lower.contains("permission_denied") || lower.contains("api key not valid") || lower.contains("invalid api key") || lower.contains("free tier is not available") || lower.contains("project unavailable") || lower.contains("api_key_invalid") || lower.contains("unregistered callers")
+                                val isTemp = lower.contains("503") || lower.contains("overloaded") || lower.contains("unavailable") || lower.contains("timeout") || lower.contains("temporarily")
+                                val isParse = err is kotlinx.serialization.SerializationException || lower.contains("missingfieldexception") || lower.contains("serialization")
+                                if (isRate) { modelExhausted429++; continue }
+                                if (isBadKey || isParse) { continue } // skip bad key / bad error payload
+                                if (isTemp) { continue }
+                                container.database.messageDao().insertMessage(Message(conversationId = conversationId, role = "model", content = "خطأ: ${msg.take(500)}"))
                                 stopped.set(true); break
                             }
                         }
@@ -188,6 +192,57 @@ class BatchForegroundService : Service() {
             }
         }
         return items.sortedBy { it.first }
+    }
+
+    private fun syncDoneIdToGithub(id: String) {
+        runCatching {
+            val app = application as PromptChatApp
+            val km = app.container.encryptedKeyManager
+            val token = km.getGithubToken()
+            val repo = km.getGithubRepo()
+            val path = km.getGithubPath()
+            if (token.isBlank() || repo.isBlank() || path.isBlank()) return
+            val api = "https://api.github.com/repos/${repo}/contents/${path}"
+            val client = okhttp3.OkHttpClient()
+            // get existing
+            val getReq = okhttp3.Request.Builder().url(api)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            var sha: String? = null
+            var ids = mutableListOf<String>()
+            client.newCall(getReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string() ?: ""
+                    val j = org.json.JSONObject(body)
+                    sha = j.optString("sha", null)
+                    val contentB64 = j.optString("content", "").replace("\n", "")
+                    if (contentB64.isNotBlank()) {
+                        val decoded = String(android.util.Base64.decode(contentB64, android.util.Base64.DEFAULT))
+                        try {
+                            val arr = org.json.JSONArray(decoded)
+                            for (i in 0 until arr.length()) ids.add(arr.optString(i))
+                        } catch (_: Exception) {
+                            ids = decoded.lines().map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+                        }
+                    }
+                }
+            }
+            if (id !in ids) ids.add(id)
+            val newContent = org.json.JSONArray(ids).toString()
+            val b64 = android.util.Base64.encodeToString(newContent.toByteArray(), android.util.Base64.NO_WRAP)
+            val payload = org.json.JSONObject().apply {
+                put("message", "Update done_ids (${ids.size})")
+                put("content", b64)
+                if (!sha.isNullOrBlank()) put("sha", sha)
+            }
+            val putReq = okhttp3.Request.Builder().url(api)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/vnd.github+json")
+                .put(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"), payload.toString()))
+                .build()
+            client.newCall(putReq).execute().close()
+        }
     }
 
     private fun saveResultJson(treeUri: Uri, id: String, answer: String) {
