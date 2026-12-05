@@ -99,11 +99,7 @@ class MainActivity : ComponentActivity() {
 
             PromptChatTheme(themeMode = themeMode, fontSize = fontSize) {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                    PromptChatAppRoot(
-                        container = container,
-                        incomingUri = incomingUriState.value,
-                        onClearIncomingUri = { incomingUriState.value = null }
-                    )
+                    com.example.ui.screens.DashboardScreen(container = container)
                 }
             }
         }
