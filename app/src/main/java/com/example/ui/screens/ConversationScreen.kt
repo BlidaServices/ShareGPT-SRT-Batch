@@ -128,6 +128,8 @@ import com.example.ui.components.MarkdownMessageView
 import com.example.ui.components.PromptIconDisplay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -178,6 +180,8 @@ fun ConversationScreen(
     var folderTreeName by remember { mutableStateOf<String?>(null) }
     var isFolderBatchRunning by remember { mutableStateOf(false) }
     var folderBatchStatus by remember { mutableStateOf<String?>(null) }
+    var batchConcurrencyText by remember { mutableStateOf("2") }
+    var batchRpmText by remember { mutableStateOf("10") }
     val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             folderTreeUri = uri
@@ -1718,6 +1722,11 @@ fun ConversationScreen(
                     if (detectedFiles.isNotEmpty()) {
                         Text("سيتم العمل على: ${detectedFiles.take(5).joinToString { it.first }}${if (detectedFiles.size > 5) " ..." else ""}", style = MaterialTheme.typography.bodySmall)
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = batchConcurrencyText, onValueChange = { batchConcurrencyText = it.filter { c -> c.isDigit() }.take(2) }, label = { Text("متزامن") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = batchRpmText, onValueChange = { batchRpmText = it.filter { c -> c.isDigit() }.take(3) }, label = { Text("طلب/دقيقة") }, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Text("مثال: متزامن 2-10 ، طلب/دقيقة 10 (0 = بدون حد).", style = MaterialTheme.typography.bodySmall)
                     Text("سيتم استخدام البرومبت الحالي. قبل البدء اضغط فحص الملفات ثم ابدأ.", style = MaterialTheme.typography.bodySmall)
                     folderBatchStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
                 }
@@ -1738,105 +1747,136 @@ fun ConversationScreen(
                     val modelName = selectedModel.ifBlank { "gemini-2.5-flash" }
                     val keyProgress = "progress_${conversationId}_${folderTreeUri?.toString() ?: ""}"
                     val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, files.size)
+                    val concurrency = batchConcurrencyText.toIntOrNull()?.coerceIn(1, 20) ?: 1
+                    val rpm = batchRpmText.toIntOrNull()?.coerceIn(0, 600) ?: 0
                     isFolderBatchRunning = true
-                    folderBatchStatus = "بدأ من ${startIndex + 1}/${files.size}..."
+                    folderBatchStatus = "بدأ من ${startIndex + 1}/${files.size} (متزامن=$concurrency، rpm=$rpm)..."
                     coroutineScope.launch {
-                        var keyIndex = 0
-                        var okCount = 0
-                        for (i in startIndex until files.size) {
-                            val (name, reader) = files[i]
-                            folderBatchStatus = "يعالج ${i + 1}/${files.size}: ${name}"
-                            val content = runCatching { reader().take(30000) }.getOrDefault("")
-                            if (content.isBlank()) { prefs.edit().putInt(keyProgress, i + 1).apply(); continue }
-                            val userText = promptText + "\n\nاسم الملف: ${name}\n\nمحتوى الملف:\n" + content
-                            container.database.messageDao().insertMessage(
-                                com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[ملف] ${name}")
-                            )
-                            var sent = false
-                            var tries = 0
-                            while (!sent && tries < keys.size) {
-                                val key = keys[keyIndex % keys.size]; keyIndex++; tries++
-                                val full = StringBuilder()
-                                val err = runCatching {
-                                    container.geminiChatService.streamChatResponse(
-                                        apiKey = key,
-                                        modelName = modelName,
-                                        promptSystemInstruction = "",
-                                        history = emptyList(),
-                                        currentUserMessage = userText
-                                    ).collect { chunk -> full.append(chunk) }
-                                }.exceptionOrNull()
-                                if (err == null && full.isNotBlank()) {
-                                    val answer = full.toString()
+                        val keyIndex = java.util.concurrent.atomic.AtomicInteger(0)
+                        val okCount = java.util.concurrent.atomic.AtomicInteger(0)
+                        val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
+                        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val sem = kotlinx.coroutines.sync.Semaphore(concurrency)
+                        val rateMutex = kotlinx.coroutines.sync.Mutex()
+                        var nextAllowedAt = 0L
+                        val minIntervalMs = if (rpm > 0) (60_000L / rpm) else 0L
+
+                        suspend fun waitRateSlot() {
+                            if (minIntervalMs <= 0) return
+                            rateMutex.lock()
+                            try {
+                                val now = System.currentTimeMillis()
+                                val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                nextAllowedAt = maxOf(now, nextAllowedAt) + minIntervalMs
+                                if (waitMs > 0) kotlinx.coroutines.delay(waitMs)
+                            } finally {
+                                rateMutex.unlock()
+                            }
+                        }
+
+                        val jobs = (startIndex until files.size).map { i ->
+                            async(kotlinx.coroutines.Dispatchers.IO) {
+                                sem.acquire()
+                                try {
+                                    if (stopped.get()) return@async
+                                    val (name, reader) = files[i]
+                                    folderBatchStatus = "يعالج ${i + 1}/${files.size}: ${name}"
+                                    val content = runCatching { reader().take(30000) }.getOrDefault("")
+                                    if (content.isBlank()) {
+                                        val d = doneCount.incrementAndGet(); prefs.edit().putInt(keyProgress, startIndex + d).apply(); return@async
+                                    }
+                                    val userText = promptText + "\n\nاسم الملف: ${name}\n\nمحتوى الملف:\n" + content
                                     container.database.messageDao().insertMessage(
-                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer)
+                                        com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[ملف] ${name}")
                                     )
-                                    // Save JSON to selected folder as <id>.json
-                                    runCatching {
-                                        val treeUri = folderTreeUri
-                                        if (treeUri != null) {
-                                            val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
-                                            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
-                                            var resultsFolderId: String? = null
-                                            context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
-                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                                                val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                                                val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
-                                                while (c.moveToNext()) {
-                                                    val n = if (nIdx >= 0) c.getString(nIdx) else null
-                                                    val m = if (mIdx >= 0) c.getString(mIdx) else null
-                                                    val idv = if (idIdx >= 0) c.getString(idIdx) else null
-                                                    if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
-                                                }
-                                            }
-                                            val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                                            val targetFolderUri = if (resultsFolderId != null) {
-                                                android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId)
-                                            } else {
-                                                android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results")
-                                                    ?: parentDocUri
-                                            }
-                                            val outName = name.substringBeforeLast('.') + ".json"
-                                            // delete existing same name
-                                            val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
-                                            context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
-                                                val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                                                val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                                                while (c.moveToNext()) {
-                                                    val n = if (nIdx >= 0) c.getString(nIdx) else null
-                                                    val idv = if (idIdx >= 0) c.getString(idIdx) else null
-                                                    if (n == outName && idv != null) {
-                                                        val delUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)
-                                                        android.provider.DocumentsContract.deleteDocument(context.contentResolver, delUri)
-                                                        break
+                                    var sent = false
+                                    var tries = 0
+                                    while (!sent && tries < keys.size && !stopped.get()) {
+                                        val key = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
+                                        tries++
+                                        waitRateSlot()
+                                        val full = StringBuilder()
+                                        val err = runCatching {
+                                            container.geminiChatService.streamChatResponse(
+                                                apiKey = key,
+                                                modelName = modelName,
+                                                promptSystemInstruction = "",
+                                                history = emptyList(),
+                                                currentUserMessage = userText
+                                            ).collect { chunk -> full.append(chunk) }
+                                        }.exceptionOrNull()
+                                        if (err == null && full.isNotBlank()) {
+                                            val answer = full.toString()
+                                            container.database.messageDao().insertMessage(
+                                                com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer)
+                                            )
+                                            runCatching {
+                                                val treeUri = folderTreeUri
+                                                if (treeUri != null) {
+                                                    val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                                                    val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                                                    var resultsFolderId: String? = null
+                                                    context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                                                        val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                        val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                        val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                                        while (c.moveToNext()) {
+                                                            val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                            val m = if (mIdx >= 0) c.getString(mIdx) else null
+                                                            val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                            if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
+                                                        }
+                                                    }
+                                                    val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                                    val targetFolderUri = if (resultsFolderId != null) {
+                                                        android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId)
+                                                    } else {
+                                                        android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results") ?: parentDocUri
+                                                    }
+                                                    val outName = name.substringBeforeLast('.') + ".json"
+                                                    val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
+                                                    context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                                                        val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                        val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                        while (c.moveToNext()) {
+                                                            val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                            val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                            if (n == outName && idv != null) {
+                                                                val delUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)
+                                                                android.provider.DocumentsContract.deleteDocument(context.contentResolver, delUri)
+                                                                break
+                                                            }
+                                                        }
+                                                    }
+                                                    val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
+                                                    if (outUri != null) {
+                                                        context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
                                                     }
                                                 }
                                             }
-                                            val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
-                                            if (outUri != null) {
-                                                context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
-                                            }
+                                            okCount.incrementAndGet(); sent = true
+                                            val d = doneCount.incrementAndGet(); prefs.edit().putInt(keyProgress, startIndex + d).apply()
+                                        } else {
+                                            val msg = err?.message ?: "empty"
+                                            if (msg.contains("429") || msg.contains("quota", true) || msg.contains("503") || msg.contains("Resource", true)) continue
+                                            container.database.messageDao().insertMessage(
+                                                com.example.data.db.Message(conversationId = conversationId, role = "model", content = "خطأ: $msg")
+                                            )
+                                            stopped.set(true)
+                                            break
                                         }
                                     }
-                                    okCount++; sent = true
-                                    prefs.edit().putInt(keyProgress, i + 1).apply()
-                                } else {
-                                    val msg = err?.message ?: "empty"
-                                    if (msg.contains("429") || msg.contains("quota", true) || msg.contains("503") || msg.contains("Resource", true)) continue
-                                    container.database.messageDao().insertMessage(
-                                        com.example.data.db.Message(conversationId = conversationId, role = "model", content = "خطأ: $msg")
-                                    )
-                                    break
+                                    if (!sent && !stopped.get()) {
+                                        stopped.set(true)
+                                    }
+                                } finally {
+                                    sem.release()
                                 }
                             }
-                            if (!sent) {
-                                folderBatchStatus = "توقف عند ${name} (خطأ/حد). يمكن الاستئناف."
-                                isFolderBatchRunning = false
-                                return@launch
-                            }
                         }
-                        prefs.edit().putInt(keyProgress, files.size).apply()
-                        folderBatchStatus = "اكتمل: ${files.size}/${files.size}"
+                        jobs.awaitAll()
+                        val done = doneCount.get()
+                        folderBatchStatus = if (stopped.get()) "توقف بعد ${startIndex + done}/${files.size}. يمكن الاستئناف." else "اكتمل: ${files.size}/${files.size}"
                         isFolderBatchRunning = false
                     }
                 }) { Text("ابدأ") }
