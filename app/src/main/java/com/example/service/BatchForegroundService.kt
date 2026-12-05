@@ -15,6 +15,8 @@ import com.example.PromptChatApp
 import com.example.R
 import com.example.data.db.Message
 import kotlinx.coroutines.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -145,7 +147,7 @@ class BatchForegroundService : Service() {
                                 val isRate = lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("rate limit") || lower.contains("too many requests")
                                 val isBadKey = lower.contains("403") || lower.contains("permission_denied") || lower.contains("api key not valid") || lower.contains("invalid api key") || lower.contains("free tier is not available") || lower.contains("project unavailable") || lower.contains("api_key_invalid") || lower.contains("unregistered callers")
                                 val isTemp = lower.contains("503") || lower.contains("overloaded") || lower.contains("unavailable") || lower.contains("timeout") || lower.contains("temporarily")
-                                val isParse = err is kotlinx.serialization.SerializationException || lower.contains("missingfieldexception") || lower.contains("serialization")
+                                val isParse = lower.contains("missingfieldexception") || lower.contains("serializationexception") || (lower.contains("serialization") && lower.contains("field"))
                                 if (isRate) { modelExhausted429++; continue }
                                 if (isBadKey || isParse) { continue } // skip bad key / bad error payload
                                 if (isTemp) { continue }
@@ -239,7 +241,7 @@ class BatchForegroundService : Service() {
             val putReq = okhttp3.Request.Builder().url(api)
                 .header("Authorization", "Bearer $token")
                 .header("Accept", "application/vnd.github+json")
-                .put(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"), payload.toString()))
+                .put(payload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(putReq).execute().close()
         }
