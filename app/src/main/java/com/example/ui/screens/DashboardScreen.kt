@@ -313,12 +313,12 @@ fun DashboardScreen(container: AppContainer) {
                                         val fullPrompt = promptText + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + content
                                         var sent = false
                                         var stopAll = false
+                                        var skipFile = false
                                         for (modelName in models) {
-                                            if (sent || stopAll || stopFlag.get()) break
+                                            if (sent || stopAll || skipFile || stopFlag.get()) break
                                             var consecutive429 = 0
-                                            var fullCyclesAll429 = 0
                                             var attempts = 0
-                                            val maxAttempts = keys.size * 3 // safety cap
+                                            val maxAttempts = keys.size * 2 // safety cap
                                             while (!sent && !stopAll && !stopFlag.get() && attempts < maxAttempts) {
                                                 val key = keys[Math.floorMod(keyPos, keys.size)]
                                                 val keyNum = Math.floorMod(keyPos, keys.size) + 1
@@ -356,11 +356,11 @@ fun DashboardScreen(container: AppContainer) {
                                                             consecutive429++
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> التالي", model = modelName) } }
                                                             if (consecutive429 >= keys.size) {
-                                                                stopAll = true
-                                                                withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح أعطت 429 على $modelName" }
-                                                                break
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = "429", detail = "كل المفاتيح 429 - تخطي الملف", model = modelName) } }
+                                                                skipFile = true
+                                                                break // جرّب الملف التالي (كل المفاتيح 429 لهذا الملف)
                                                             }
-                                                            continue // 429 -> انتقل للمفتاح التالي فورًا (بدون إعادة محاولة)
+                                                            continue // 429 -> انتقل للمفتاح التالي فورًا على نفس الملف (بدون إعادة محاولة)
                                                         }
                                                         "badkey" -> {
                                                             consecutive429 = 0
@@ -386,8 +386,8 @@ fun DashboardScreen(container: AppContainer) {
                                             }
                                         }
                                         if (stopAll) { stopFlag.set(true); break@outer }
-                                        if (!sent && !stopFlag.get()) {
-                                            withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
+                                        if (!sent && !stopFlag.get() && !skipFile) {
+                                            withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok" || r.status == "rate") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
                                         }
                                         prefs.edit().putInt(keyProgress, idx + 1).apply()
                                     }
