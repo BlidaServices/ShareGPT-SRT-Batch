@@ -398,7 +398,11 @@ fun DashboardScreen(container: AppContainer) {
                                                         "rate" -> {
                                                             consecutive429++
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> التالي", model = modelName) } }
-                                                            if (consecutive429 >= keys.size || fixedKeyIndex != null) {
+                                                            if (fixedKeyIndex != null) {
+                                                                // في وضع تقسيم المفاتيح: هذا المفتاح حصل 429 لهذا الموديل -> جرّب موديل آخر لنفس المفتاح
+                                                                break
+                                                            }
+                                                            if (consecutive429 >= keys.size) {
                                                                 blockedModels.add(modelName)
                                                                 val hasOther = models.any { !blockedModels.contains(it) }
                                                                 if (!hasOther) {
