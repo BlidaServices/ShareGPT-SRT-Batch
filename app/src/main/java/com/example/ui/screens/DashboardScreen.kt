@@ -263,7 +263,7 @@ fun DashboardScreen(container: AppContainer) {
                             FilterChip(
                                 selected = splitByKey,
                                 onClick = { splitByKey = !splitByKey },
-                                label = { Text(if (splitByKey) "تقسيم حسب المفاتيح: مفعل" else "تقسيم حسب المفاتيح") }
+                                label = { Text(if (splitByKey) "عرض حسب المفتاح: مفعل" else "عرض حسب المفتاح") }
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -337,6 +337,19 @@ fun DashboardScreen(container: AppContainer) {
                                     val sem = Semaphore(parallelN)
 
                                     val blockedModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                                    val stickyKeyIndex = AtomicInteger(0) // مفتاح حالي ثابت حتى يصيب 429
+                                    val exhaustedKeysByModel = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
+
+                                    fun nextAvailableKey(modelName: String): Int? {
+                                        val ex = exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
+                                        val n = keys.size
+                                        val start = Math.floorMod(stickyKeyIndex.get(), n)
+                                        for (i in 0 until n) {
+                                            val cand = (start + i) % n
+                                            if (!ex.contains(cand)) return cand
+                                        }
+                                        return null
+                                    }
 
                                     suspend fun processIdx(idx: Int, fixedKeyIndex: Int? = null, keyBlockedModels: MutableSet<String>? = null): Boolean {
                                         if (stopFlag.get()) return true
@@ -356,11 +369,26 @@ fun DashboardScreen(container: AppContainer) {
                                             if (sent || skipFile || stopFlag.get()) break
                                             if (fixedKeyIndex == null && blockedModels.contains(modelName)) continue
                                             if (fixedKeyIndex != null && keyBlockedModels?.contains(modelName) == true) continue
-                                            var consecutive429 = 0
                                             var attempts = 0
-                                            val maxAttempts = if (fixedKeyIndex != null) 2 else keys.size * 2
+                                            val maxAttempts = keys.size * 3
                                             while (!sent && !stopFlag.get() && attempts < maxAttempts) {
-                                                val pos = if (fixedKeyIndex != null) fixedKeyIndex else keyPos.getAndIncrement()
+                                                val pos = if (fixedKeyIndex != null) {
+                                                    fixedKeyIndex
+                                                } else {
+                                                    val avail = nextAvailableKey(modelName)
+                                                    if (avail == null) {
+                                                        blockedModels.add(modelName)
+                                                        val hasOther = models.any { !blockedModels.contains(it) }
+                                                        if (!hasOther) {
+                                                            stopFlag.set(true)
+                                                            withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
+                                                            return false
+                                                        }
+                                                        break // جرّب نموذج آخر
+                                                    }
+                                                    stickyKeyIndex.set(avail)
+                                                    avail
+                                                }
                                                 val key = keys[Math.floorMod(pos, keys.size)]
                                                 val keyNum = Math.floorMod(pos, keys.size) + 1
                                                 attempts++
@@ -397,10 +425,8 @@ fun DashboardScreen(container: AppContainer) {
                                                     val info = classifyError(err ?: RuntimeException("empty response"))
                                                     when (info.kind) {
                                                         "rate" -> {
-                                                            consecutive429++
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum", model = modelName) } }
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> تبديل", model = modelName) } }
                                                             if (fixedKeyIndex != null) {
-                                                                // وضع تقسيم المفاتيح: جرّب موديل آخر لنفس المفتاح؛ إن لم يوجد أوقف هذا المفتاح فقط
                                                                 keyBlockedModels?.add(modelName)
                                                                 val hasOther = models.any { keyBlockedModels?.contains(it) != true }
                                                                 if (!hasOther) {
@@ -409,22 +435,29 @@ fun DashboardScreen(container: AppContainer) {
                                                                 }
                                                                 break // جرّب موديل آخر لهذا المفتاح
                                                             }
-                                                            if (consecutive429 >= keys.size) {
+                                                            // ثبّت على مفتاح حتى 429 ثم انتقل للمفتاح التالي (ولا تعُد لهذا المفتاح لنفس النموذج)
+                                                            exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
+                                                            val next = nextAvailableKey(modelName)
+                                                            if (next == null) {
                                                                 blockedModels.add(modelName)
                                                                 val hasOther = models.any { !blockedModels.contains(it) }
                                                                 if (!hasOther) {
                                                                     stopFlag.set(true)
-                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: 429 ولا يوجد نموذج بديل" }
+                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
                                                                     return false
                                                                 }
-                                                                break // جرّب موديل آخر
+                                                                break // جرّب نموذج آخر
                                                             }
-                                                            continue
+                                                            stickyKeyIndex.set(next)
+                                                            continue // أعد المحاولة على نفس الملف بالمفتاح التالي
                                                         }
                                                         "badkey" -> {
-                                                            consecutive429 = 0
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
-                                                            if (fixedKeyIndex != null) { return false } // مفتاح سيئ: أوقف هذا العامل فقط
+                                                            if (fixedKeyIndex != null) { return false }
+                                                            exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
+                                                            val next = nextAvailableKey(modelName)
+                                                            if (next == null) { blockedModels.add(modelName); break }
+                                                            stickyKeyIndex.set(next)
                                                             continue
                                                         }
                                                         "notfound" -> {
@@ -433,12 +466,10 @@ fun DashboardScreen(container: AppContainer) {
                                                             break
                                                         }
                                                         "server" -> {
-                                                            consecutive429 = 0
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خطأ خادم $keyNum", model = modelName) } }
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خطأ خادم $keyNum - إعادة", model = modelName) } }
                                                             continue
                                                         }
                                                         else -> {
-                                                            consecutive429 = 0
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short.take(40), model = modelName) } }
                                                             break
                                                         }
@@ -454,21 +485,7 @@ fun DashboardScreen(container: AppContainer) {
                                     }
 
                                     val indices = rows.indices.drop(startIndex).toList()
-                                    if (splitByKey) {
-                                        val keyCount = keys.size.coerceAtLeast(1)
-                                        val jobs = (0 until keyCount).map { kIdx ->
-                                            async(Dispatchers.IO) {
-                                                val myIndices = indices.filter { it % keyCount == kIdx }
-                                                val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-                                                for (idx in myIndices) {
-                                                    if (stopFlag.get()) break
-                                                    val cont = processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
-                                                    if (!cont) break // أوقف هذا المفتاح فقط
-                                                }
-                                            }
-                                        }
-                                        jobs.awaitAll()
-                                    } else if (parallelN <= 1) {
+                                    if (parallelN <= 1) {
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
                                             val cont = processIdx(idx)
