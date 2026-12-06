@@ -108,6 +108,8 @@ fun DashboardScreen(container: AppContainer) {
     val stopFlag = remember { AtomicBoolean(false) }
     var parallelMode by remember { mutableStateOf(false) }
     var parallelCountText by remember { mutableStateOf("4") }
+    var splitByKey by remember { mutableStateOf(false) }
+    var selectedKeyTab by remember { mutableStateOf(0) } // 0=all, 1..n = key index
 
     val allKeys = remember { mutableStateListOf<String>() }
     LaunchedEffect(Unit) { allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }
@@ -182,6 +184,8 @@ fun DashboardScreen(container: AppContainer) {
     }
 
     val cs = MaterialTheme.colorScheme
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val runningIndex = rows.indexOfFirst { it.status == "running" }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -192,10 +196,12 @@ fun DashboardScreen(container: AppContainer) {
         },
         containerColor = cs.background
     ) { pad ->
+        Box(Modifier.fillMaxSize().padding(pad)) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(pad).padding(horizontal = 12.dp),
+            state = listState,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
+            contentPadding = PaddingValues(bottom = 90.dp)
         ) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
@@ -252,6 +258,13 @@ fun DashboardScreen(container: AppContainer) {
                                     singleLine = true
                                 )
                             }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = splitByKey,
+                                onClick = { splitByKey = !splitByKey },
+                                label = { Text(if (splitByKey) "تقسيم حسب المفاتيح: مفعل" else "تقسيم حسب المفاتيح") }
+                            )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
@@ -323,7 +336,9 @@ fun DashboardScreen(container: AppContainer) {
                                     val parallelN = if (parallelMode) (parallelCountText.toIntOrNull()?.coerceIn(1, 50) ?: 4) else 1
                                     val sem = Semaphore(parallelN)
 
-                                    suspend fun processIdx(idx: Int) {
+                                    val blockedModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+                                    suspend fun processIdx(idx: Int, fixedKeyIndex: Int? = null) {
                                         if (stopFlag.get()) return
                                         val rowNow = rows.getOrNull(idx) ?: return
                                         if (rowNow.status == "ok") { return }
@@ -339,11 +354,12 @@ fun DashboardScreen(container: AppContainer) {
                                         var skipFile = false
                                         for (modelName in models) {
                                             if (sent || skipFile || stopFlag.get()) break
+                                            if (blockedModels.contains(modelName)) continue
                                             var consecutive429 = 0
                                             var attempts = 0
-                                            val maxAttempts = keys.size * 2
+                                            val maxAttempts = if (fixedKeyIndex != null) 2 else keys.size * 2
                                             while (!sent && !stopFlag.get() && attempts < maxAttempts) {
-                                                val pos = keyPos.getAndIncrement()
+                                                val pos = if (fixedKeyIndex != null) fixedKeyIndex else keyPos.getAndIncrement()
                                                 val key = keys[Math.floorMod(pos, keys.size)]
                                                 val keyNum = Math.floorMod(pos, keys.size) + 1
                                                 attempts++
@@ -382,19 +398,26 @@ fun DashboardScreen(container: AppContainer) {
                                                         "rate" -> {
                                                             consecutive429++
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> التالي", model = modelName) } }
-                                                            if (consecutive429 >= keys.size) {
-                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = "429", detail = "كل المفاتيح 429 - تخطي الملف", model = modelName) } }
-                                                                skipFile = true
-                                                                break
+                                                            if (consecutive429 >= keys.size || fixedKeyIndex != null) {
+                                                                blockedModels.add(modelName)
+                                                                val hasOther = models.any { !blockedModels.contains(it) }
+                                                                if (!hasOther) {
+                                                                    stopFlag.set(true)
+                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: 429 ولا يوجد نموذج بديل" }
+                                                                    return
+                                                                }
+                                                                break // جرّب موديل آخر
                                                             }
                                                             continue
                                                         }
                                                         "badkey" -> {
                                                             consecutive429 = 0
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
+                                                            if (fixedKeyIndex != null) { skipFile = true; break }
                                                             continue
                                                         }
                                                         "notfound" -> {
+                                                            blockedModels.add(modelName)
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
                                                             break
                                                         }
@@ -419,7 +442,19 @@ fun DashboardScreen(container: AppContainer) {
                                     }
 
                                     val indices = rows.indices.drop(startIndex).toList()
-                                    if (parallelN <= 1) {
+                                    if (splitByKey) {
+                                        val keyCount = keys.size.coerceAtLeast(1)
+                                        val jobs = (0 until keyCount).map { kIdx ->
+                                            async(Dispatchers.IO) {
+                                                val myIndices = indices.filter { it % keyCount == kIdx }
+                                                for (idx in myIndices) {
+                                                    if (stopFlag.get()) break
+                                                    processIdx(idx, fixedKeyIndex = kIdx)
+                                                }
+                                            }
+                                        }
+                                        jobs.awaitAll()
+                                    } else if (parallelN <= 1) {
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
                                             processIdx(idx)
@@ -458,7 +493,29 @@ fun DashboardScreen(container: AppContainer) {
                 Text("الملفات", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
             }
 
-            itemsIndexed(rows, key = { _, r -> r.name }) { index, row ->
+            if (splitByKey) {
+                val keyCount = if (selectedKeyIdxs.isEmpty()) allKeys.size else selectedKeyIdxs.size
+                item {
+                    ScrollableTabRow(selectedTabIndex = selectedKeyTab.coerceAtMost(keyCount), edgePadding = 0.dp) {
+                        Tab(selected = selectedKeyTab == 0, onClick = { selectedKeyTab = 0 }, text = { Text("الكل") })
+                        for (i in 1..keyCount.coerceAtLeast(0)) {
+                            Tab(selected = selectedKeyTab == i, onClick = { selectedKeyTab = i }, text = { Text("مفتاح $i") })
+                        }
+                    }
+                }
+            }
+
+            val displayedRows = if (!splitByKey || selectedKeyTab == 0) {
+                rows.mapIndexed { i, r -> i to r }
+            } else {
+                val keyCount = (if (selectedKeyIdxs.isEmpty()) allKeys.size else selectedKeyIdxs.size).coerceAtLeast(1)
+                val tabKey = (selectedKeyTab - 1).coerceIn(0, keyCount - 1)
+                rows.mapIndexedNotNull { i, r -> if (i % keyCount == tabKey) i to r else null }
+            }
+
+            itemsIndexed(displayedRows, key = { _, pair -> pair.second.name }) { _, pair ->
+                val index = pair.first
+                val row = pair.second
                 val successBg = Color(0xFF22C55E).copy(alpha = 0.16f)
                 val successFg = Color(0xFF86EFAC)
                 val failBg = Color(0xFFEF4444).copy(alpha = 0.16f)
@@ -485,6 +542,21 @@ fun DashboardScreen(container: AppContainer) {
                     }
                 }
             }
+        }
+
+        Column(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SmallFloatingActionButton(onClick = { scope.launch { listState.animateScrollToItem(0) } }, containerColor = cs.secondaryContainer) { Text("↑") }
+            SmallFloatingActionButton(onClick = {
+                scope.launch {
+                    val idx = rows.indexOfFirst { it.status == "running" }
+                    if (idx >= 0) listState.animateScrollToItem((idx + 2).coerceAtMost((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)))
+                }
+            }, containerColor = cs.primaryContainer) { Text("●") }
+            SmallFloatingActionButton(onClick = { scope.launch { val last = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0); listState.animateScrollToItem(last) } }, containerColor = cs.secondaryContainer) { Text("↓") }
+        }
         }
     }
 }
