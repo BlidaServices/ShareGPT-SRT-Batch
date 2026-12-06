@@ -32,6 +32,7 @@ import com.example.di.AppContainer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
@@ -104,6 +105,8 @@ fun DashboardScreen(container: AppContainer) {
     var showPrompt by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     val stopFlag = remember { AtomicBoolean(false) }
+    var parallelMode by remember { mutableStateOf(false) }
+    var parallelCountText by remember { mutableStateOf("4") }
 
     val allKeys = remember { mutableStateListOf<String>() }
     LaunchedEffect(Unit) { allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }
@@ -214,7 +217,7 @@ fun DashboardScreen(container: AppContainer) {
             item {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatCard("الكل", total, cs.primary, Modifier.weight(1f))
-                    StatCard("ناجح", done, cs.tertiary, Modifier.weight(1f))
+                    StatCard("ناجح", done, Color(0xFF22C55E), Modifier.weight(1f))
                     StatCard("شغال", runningCount, cs.secondary, Modifier.weight(1f))
                     StatCard("خطأ", errCount, cs.error, Modifier.weight(1f))
                     StatCard("باقي", remaining, cs.outline, Modifier.weight(1f))
@@ -225,13 +228,29 @@ fun DashboardScreen(container: AppContainer) {
                 Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainerLow), shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("التحكم", fontWeight = FontWeight.Bold)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM (0=بدون)") }, modifier = Modifier.width(130.dp), singleLine = true)
                             val keysLabel = when {
                                 selectedKeyIdxs.isEmpty() -> "المفاتيح: الكل (${allKeys.size})"
                                 else -> "المفاتيح: ${selectedKeyIdxs.size}/${allKeys.size}"
                             }
                             OutlinedButton(onClick = { showKeys = !showKeys; showModels = false }) { Text(keysLabel, maxLines = 1) }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = parallelMode,
+                                onClick = { parallelMode = !parallelMode },
+                                label = { Text(if (parallelMode) "التوازي: مفعل" else "التوازي: معطل") }
+                            )
+                            if (parallelMode) {
+                                OutlinedTextField(
+                                    value = parallelCountText,
+                                    onValueChange = { parallelCountText = it.filter(Char::isDigit).take(2) },
+                                    label = { Text("عدد متوازي") },
+                                    modifier = Modifier.width(120.dp),
+                                    singleLine = true
+                                )
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
@@ -296,42 +315,48 @@ fun DashboardScreen(container: AppContainer) {
                                 val keyProgress = "progress_dashboard_${tree}"
                                 val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
                                 scope.launch(Dispatchers.IO) {
-                                    var keyPos = 0
+                                    val keyPos = AtomicInteger(0)
+                                    val rateMutex = Mutex()
                                     var nextAllowedAt = 0L
-                                    var processed = 0
-                                    outer@ for (idx in rows.indices.drop(startIndex)) {
-                                        if (stopFlag.get()) break@outer
-                                        val rowNow = rows.getOrNull(idx) ?: continue
-                                        if (rowNow.status == "ok") { continue }
+                                    val doneCounter = AtomicInteger(0)
+                                    val parallelN = if (parallelMode) (parallelCountText.toIntOrNull()?.coerceIn(1, 50) ?: 4) else 1
+                                    val sem = Semaphore(parallelN)
+
+                                    suspend fun processIdx(idx: Int) {
+                                        if (stopFlag.get()) return
+                                        val rowNow = rows.getOrNull(idx) ?: return
+                                        if (rowNow.status == "ok") { return }
                                         withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "running", code = "...", detail = "بدء", model = "") } }
                                         val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
                                         if (content.isBlank()) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
                                             prefs.edit().putInt(keyProgress, idx + 1).apply()
-                                            continue
+                                            return
                                         }
                                         val fullPrompt = promptText + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + content
                                         var sent = false
-                                        var stopAll = false
                                         var skipFile = false
                                         for (modelName in models) {
-                                            if (sent || stopAll || skipFile || stopFlag.get()) break
+                                            if (sent || skipFile || stopFlag.get()) break
                                             var consecutive429 = 0
                                             var attempts = 0
-                                            val maxAttempts = keys.size * 2 // safety cap
-                                            while (!sent && !stopAll && !stopFlag.get() && attempts < maxAttempts) {
-                                                val key = keys[Math.floorMod(keyPos, keys.size)]
-                                                val keyNum = Math.floorMod(keyPos, keys.size) + 1
-                                                keyPos++
+                                            val maxAttempts = keys.size * 2
+                                            while (!sent && !stopFlag.get() && attempts < maxAttempts) {
+                                                val pos = keyPos.getAndIncrement()
+                                                val key = keys[Math.floorMod(pos, keys.size)]
+                                                val keyNum = Math.floorMod(pos, keys.size) + 1
                                                 attempts++
                                                 if (minInterval > 0) {
-                                                    val now = System.currentTimeMillis()
-                                                    val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                    nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
-                                                    if (waitMs > 0) delay(waitMs)
+                                                    rateMutex.lock()
+                                                    try {
+                                                        val now = System.currentTimeMillis()
+                                                        val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                        nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
+                                                        if (waitMs > 0) delay(waitMs)
+                                                    } finally { rateMutex.unlock() }
                                                 }
                                                 withContext(Dispatchers.Main) {
-                                                    statusMsg = "ملف ${startIndex + processed + 1}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
+                                                    statusMsg = "شغال ${doneCounter.get()}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
                                                     updateRow(idx) { it.copy(status = "running", code = "...", detail = "مفتاح $keyNum/${keys.size}", model = modelName) }
                                                 }
                                                 val full = StringBuilder()
@@ -342,10 +367,11 @@ fun DashboardScreen(container: AppContainer) {
                                                 if (err == null && full.isNotBlank()) {
                                                     val answer = full.toString()
                                                     saveResultJson(context, tree, rowNow.id, answer)
-                                                    prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                                    val d = doneCounter.incrementAndGet()
+                                                    prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
                                                     withContext(Dispatchers.Main) {
                                                         updateRow(idx) { it.copy(status = "ok", code = "200", detail = "مفتاح $keyNum", model = modelName) }
-                                                        statusMsg = "تم ${idx + 1}/${rows.size}"
+                                                        statusMsg = "تم $d/${rows.size}"
                                                     }
                                                     sent = true
                                                     break
@@ -358,18 +384,18 @@ fun DashboardScreen(container: AppContainer) {
                                                             if (consecutive429 >= keys.size) {
                                                                 withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = "429", detail = "كل المفاتيح 429 - تخطي الملف", model = modelName) } }
                                                                 skipFile = true
-                                                                break // جرّب الملف التالي (كل المفاتيح 429 لهذا الملف)
+                                                                break
                                                             }
-                                                            continue // 429 -> انتقل للمفتاح التالي فورًا على نفس الملف (بدون إعادة محاولة)
+                                                            continue
                                                         }
                                                         "badkey" -> {
                                                             consecutive429 = 0
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
-                                                            continue // جرّب المفتاح التالي
+                                                            continue
                                                         }
                                                         "notfound" -> {
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
-                                                            break // جرّب موديل آخر
+                                                            break
                                                         }
                                                         "server" -> {
                                                             consecutive429 = 0
@@ -385,11 +411,29 @@ fun DashboardScreen(container: AppContainer) {
                                                 }
                                             }
                                         }
-                                        if (stopAll) { stopFlag.set(true); break@outer }
                                         if (!sent && !stopFlag.get() && !skipFile) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok" || r.status == "rate") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
                                         }
-                                        prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                        prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                    }
+
+                                    val indices = rows.indices.drop(startIndex).toList()
+                                    if (parallelN <= 1) {
+                                        for (idx in indices) {
+                                            if (stopFlag.get()) break
+                                            processIdx(idx)
+                                        }
+                                    } else {
+                                        val queue = java.util.concurrent.ConcurrentLinkedQueue(indices)
+                                        val workers = (1..minOf(parallelN, indices.size.coerceAtLeast(1))).map {
+                                            async(Dispatchers.IO) {
+                                                while (!stopFlag.get()) {
+                                                    val idx = queue.poll() ?: break
+                                                    sem.withPermit { processIdx(idx) }
+                                                }
+                                            }
+                                        }
+                                        workers.awaitAll()
                                     }
                                     withContext(Dispatchers.Main) {
                                         running = false
@@ -414,11 +458,15 @@ fun DashboardScreen(container: AppContainer) {
             }
 
             itemsIndexed(rows, key = { _, r -> r.name }) { index, row ->
+                val successBg = Color(0xFF22C55E).copy(alpha = 0.16f)
+                val successFg = Color(0xFF86EFAC)
+                val failBg = Color(0xFFEF4444).copy(alpha = 0.16f)
+                val failFg = Color(0xFFFCA5A5)
                 val (bg, fg, label) = when (row.status) {
-                    "ok" -> Triple(cs.tertiaryContainer, cs.onTertiaryContainer, "ناجح")
+                    "ok" -> Triple(successBg, successFg, "ناجح")
                     "running" -> Triple(cs.secondaryContainer, cs.onSecondaryContainer, "جارٍ")
-                    "rate" -> Triple(cs.errorContainer.copy(alpha = 0.7f), cs.onErrorContainer, "حد/429")
-                    "error", "badkey", "notfound" -> Triple(cs.errorContainer, cs.onErrorContainer, "خطأ")
+                    "rate" -> Triple(Color(0xFFF59E0B).copy(alpha = 0.16f), Color(0xFFFCD34D), "حد/429")
+                    "error", "badkey", "notfound" -> Triple(failBg, failFg, "خطأ")
                     else -> Triple(cs.surfaceContainerHigh, cs.onSurfaceVariant, "انتظار")
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = bg), shape = RoundedCornerShape(14.dp)) {
@@ -443,10 +491,10 @@ fun DashboardScreen(container: AppContainer) {
 @Composable
 private fun StatusDot(status: String, cs: ColorScheme) {
     val color = when (status) {
-        "ok" -> cs.tertiary
+        "ok" -> Color(0xFF22C55E)
         "running" -> cs.secondary
-        "rate" -> cs.error.copy(alpha = 0.8f)
-        "error", "badkey", "notfound" -> cs.error
+        "rate" -> Color(0xFFF59E0B)
+        "error", "badkey", "notfound" -> Color(0xFFEF4444)
         else -> cs.outline
     }
     Box(Modifier.size(10.dp).clip(CircleShape).background(color))
