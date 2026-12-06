@@ -338,23 +338,24 @@ fun DashboardScreen(container: AppContainer) {
 
                                     val blockedModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-                                    suspend fun processIdx(idx: Int, fixedKeyIndex: Int? = null) {
-                                        if (stopFlag.get()) return
-                                        val rowNow = rows.getOrNull(idx) ?: return
-                                        if (rowNow.status == "ok") { return }
+                                    suspend fun processIdx(idx: Int, fixedKeyIndex: Int? = null, keyBlockedModels: MutableSet<String>? = null): Boolean {
+                                        if (stopFlag.get()) return true
+                                        val rowNow = rows.getOrNull(idx) ?: return true
+                                        if (rowNow.status == "ok") { return true }
                                         withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "running", code = "...", detail = "بدء", model = "") } }
                                         val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
                                         if (content.isBlank()) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
                                             prefs.edit().putInt(keyProgress, idx + 1).apply()
-                                            return
+                                            return true
                                         }
                                         val fullPrompt = promptText + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + content
                                         var sent = false
                                         var skipFile = false
                                         for (modelName in models) {
                                             if (sent || skipFile || stopFlag.get()) break
-                                            if (blockedModels.contains(modelName)) continue
+                                            if (fixedKeyIndex == null && blockedModels.contains(modelName)) continue
+                                            if (fixedKeyIndex != null && keyBlockedModels?.contains(modelName) == true) continue
                                             var consecutive429 = 0
                                             var attempts = 0
                                             val maxAttempts = if (fixedKeyIndex != null) 2 else keys.size * 2
@@ -397,10 +398,16 @@ fun DashboardScreen(container: AppContainer) {
                                                     when (info.kind) {
                                                         "rate" -> {
                                                             consecutive429++
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> التالي", model = modelName) } }
+                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum", model = modelName) } }
                                                             if (fixedKeyIndex != null) {
-                                                                // في وضع تقسيم المفاتيح: هذا المفتاح حصل 429 لهذا الموديل -> جرّب موديل آخر لنفس المفتاح
-                                                                break
+                                                                // وضع تقسيم المفاتيح: جرّب موديل آخر لنفس المفتاح؛ إن لم يوجد أوقف هذا المفتاح فقط
+                                                                keyBlockedModels?.add(modelName)
+                                                                val hasOther = models.any { keyBlockedModels?.contains(it) != true }
+                                                                if (!hasOther) {
+                                                                    withContext(Dispatchers.Main) { statusMsg = "مفتاح $keyNum توقف (429) - باقي المفاتيح تعمل" }
+                                                                    return false
+                                                                }
+                                                                break // جرّب موديل آخر لهذا المفتاح
                                                             }
                                                             if (consecutive429 >= keys.size) {
                                                                 blockedModels.add(modelName)
@@ -408,7 +415,7 @@ fun DashboardScreen(container: AppContainer) {
                                                                 if (!hasOther) {
                                                                     stopFlag.set(true)
                                                                     withContext(Dispatchers.Main) { statusMsg = "توقف: 429 ولا يوجد نموذج بديل" }
-                                                                    return
+                                                                    return false
                                                                 }
                                                                 break // جرّب موديل آخر
                                                             }
@@ -417,11 +424,11 @@ fun DashboardScreen(container: AppContainer) {
                                                         "badkey" -> {
                                                             consecutive429 = 0
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
-                                                            if (fixedKeyIndex != null) { skipFile = true; break }
+                                                            if (fixedKeyIndex != null) { return false } // مفتاح سيئ: أوقف هذا العامل فقط
                                                             continue
                                                         }
                                                         "notfound" -> {
-                                                            blockedModels.add(modelName)
+                                                            if (fixedKeyIndex != null) keyBlockedModels?.add(modelName) else blockedModels.add(modelName)
                                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
                                                             break
                                                         }
@@ -443,6 +450,7 @@ fun DashboardScreen(container: AppContainer) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok" || r.status == "rate") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
                                         }
                                         prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                        return true
                                     }
 
                                     val indices = rows.indices.drop(startIndex).toList()
@@ -451,9 +459,11 @@ fun DashboardScreen(container: AppContainer) {
                                         val jobs = (0 until keyCount).map { kIdx ->
                                             async(Dispatchers.IO) {
                                                 val myIndices = indices.filter { it % keyCount == kIdx }
+                                                val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                                                 for (idx in myIndices) {
                                                     if (stopFlag.get()) break
-                                                    processIdx(idx, fixedKeyIndex = kIdx)
+                                                    val cont = processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
+                                                    if (!cont) break // أوقف هذا المفتاح فقط
                                                 }
                                             }
                                         }
@@ -461,7 +471,8 @@ fun DashboardScreen(container: AppContainer) {
                                     } else if (parallelN <= 1) {
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
-                                            processIdx(idx)
+                                            val cont = processIdx(idx)
+                                            if (!cont) break
                                         }
                                     } else {
                                         val queue = java.util.concurrent.ConcurrentLinkedQueue(indices)
@@ -469,7 +480,8 @@ fun DashboardScreen(container: AppContainer) {
                                             async(Dispatchers.IO) {
                                                 while (!stopFlag.get()) {
                                                     val idx = queue.poll() ?: break
-                                                    sem.withPermit { processIdx(idx) }
+                                                    val cont = sem.withPermit { processIdx(idx) }
+                                                    if (!cont) break
                                                 }
                                             }
                                         }
