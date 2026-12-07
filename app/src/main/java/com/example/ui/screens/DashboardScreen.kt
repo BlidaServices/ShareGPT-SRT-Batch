@@ -247,16 +247,10 @@ fun DashboardScreen(container: AppContainer) {
                             FilterChip(
                                 selected = parallelMode,
                                 onClick = { parallelMode = !parallelMode },
-                                label = { Text(if (parallelMode) "التوازي: مفعل" else "التوازي: معطل") }
+                                label = { Text(if (parallelMode) "توازي المفاتيح: مفعل" else "توازي المفاتيح: معطل") }
                             )
                             if (parallelMode) {
-                                OutlinedTextField(
-                                    value = parallelCountText,
-                                    onValueChange = { parallelCountText = it.filter(Char::isDigit).take(2) },
-                                    label = { Text("عدد متوازي") },
-                                    modifier = Modifier.width(120.dp),
-                                    singleLine = true
-                                )
+                                Text("عامل واحد لكل مفتاح/مشروع", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -329,16 +323,14 @@ fun DashboardScreen(container: AppContainer) {
                                 val keyProgress = "progress_dashboard_${tree}"
                                 val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
                                 scope.launch(Dispatchers.IO) {
-                                    val keyPos = AtomicInteger(0)
                                     val rateMutex = Mutex()
                                     var nextAllowedAt = 0L
                                     val doneCounter = AtomicInteger(0)
-                                    val parallelN = if (parallelMode) (parallelCountText.toIntOrNull()?.coerceIn(1, 50) ?: 4) else 1
-                                    val sem = Semaphore(parallelN)
 
                                     val blockedModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                                     val stickyKeyIndex = AtomicInteger(0) // مفتاح حالي ثابت حتى يصيب 429
                                     val exhaustedKeysByModel = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
+                                    val nextAllowedByKey = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
 
                                     fun nextAvailableKey(modelName: String): Int? {
                                         val ex = exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
@@ -393,13 +385,27 @@ fun DashboardScreen(container: AppContainer) {
                                                 val keyNum = Math.floorMod(pos, keys.size) + 1
                                                 attempts++
                                                 if (minInterval > 0) {
-                                                    rateMutex.lock()
-                                                    try {
-                                                        val now = System.currentTimeMillis()
-                                                        val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                        nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
-                                                        if (waitMs > 0) delay(waitMs)
-                                                    } finally { rateMutex.unlock() }
+                                                    if (fixedKeyIndex != null) {
+                                                        val gate = nextAllowedByKey.getOrPut(fixedKeyIndex) { java.util.concurrent.atomic.AtomicLong(0L) }
+                                                        while (true) {
+                                                            val now = System.currentTimeMillis()
+                                                            val prev = gate.get()
+                                                            val allowed = maxOf(now, prev)
+                                                            val waitMs = (allowed - now).coerceAtLeast(0)
+                                                            if (gate.compareAndSet(prev, allowed + minInterval)) {
+                                                                if (waitMs > 0) delay(waitMs)
+                                                                break
+                                                            }
+                                                        }
+                                                    } else {
+                                                        rateMutex.lock()
+                                                        try {
+                                                            val now = System.currentTimeMillis()
+                                                            val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                            nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
+                                                            if (waitMs > 0) delay(waitMs)
+                                                        } finally { rateMutex.unlock() }
+                                                    }
                                                 }
                                                 withContext(Dispatchers.Main) {
                                                     statusMsg = "شغال ${doneCounter.get()}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
@@ -485,24 +491,28 @@ fun DashboardScreen(container: AppContainer) {
                                     }
 
                                     val indices = rows.indices.drop(startIndex).toList()
-                                    if (parallelN <= 1) {
+                                    if (parallelMode) {
+                                        // توازي مضبوط: عامل لكل مفتاح/مشروع، كل مفتاح يعالج حصته فقط مع RPM خاص به
+                                        val keyCount = keys.size.coerceAtLeast(1)
+                                        val jobs = (0 until keyCount).map { kIdx ->
+                                            async(Dispatchers.IO) {
+                                                val myIndices = indices.filterIndexed { pos, _ -> pos % keyCount == kIdx }
+                                                val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                                                for (idx in myIndices) {
+                                                    if (stopFlag.get()) break
+                                                    val cont = processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
+                                                    if (!cont) break // هذا المفتاح فقط توقف (429/مشكلة مفتاح)
+                                                }
+                                            }
+                                        }
+                                        jobs.awaitAll()
+                                    } else {
+                                        // وضع آمن: مفتاح واحد ثابت حتى 429 ثم تبديل للمفتاح التالي
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
                                             val cont = processIdx(idx)
                                             if (!cont) break
                                         }
-                                    } else {
-                                        val queue = java.util.concurrent.ConcurrentLinkedQueue(indices)
-                                        val workers = (1..minOf(parallelN, indices.size.coerceAtLeast(1))).map {
-                                            async(Dispatchers.IO) {
-                                                while (!stopFlag.get()) {
-                                                    val idx = queue.poll() ?: break
-                                                    val cont = sem.withPermit { processIdx(idx) }
-                                                    if (!cont) break
-                                                }
-                                            }
-                                        }
-                                        workers.awaitAll()
                                     }
                                     withContext(Dispatchers.Main) {
                                         running = false
