@@ -492,20 +492,29 @@ fun DashboardScreen(container: AppContainer) {
 
                                     val indices = rows.indices.drop(startIndex).toList()
                                     if (parallelMode) {
-                                        // توازي مضبوط: عامل لكل مفتاح/مشروع، كل مفتاح يعالج حصته فقط مع RPM خاص به
+                                        // توازي متزامن: كل مفتاح يأخذ ملفًا واحدًا في نفس الدفعة، ولا ننتقل للدفعة التالية حتى تنتهي الدفعة الحالية
                                         val keyCount = keys.size.coerceAtLeast(1)
-                                        val jobs = (0 until keyCount).map { kIdx ->
-                                            async(Dispatchers.IO) {
-                                                val myIndices = indices.filterIndexed { pos, _ -> pos % keyCount == kIdx }
-                                                val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-                                                for (idx in myIndices) {
-                                                    if (stopFlag.get()) break
-                                                    val cont = processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
-                                                    if (!cont) break // هذا المفتاح فقط توقف (429/مشكلة مفتاح)
+                                        var cursor = 0
+                                        while (cursor < indices.size && !stopFlag.get()) {
+                                            val wave = mutableListOf<Int>()
+                                            var scan = cursor
+                                            while (wave.size < keyCount && scan < indices.size) {
+                                                val idx = indices[scan]
+                                                val st = rows.getOrNull(idx)?.status
+                                                if (st != "ok") wave.add(idx)
+                                                scan++
+                                            }
+                                            cursor = scan
+                                            if (wave.isEmpty()) continue
+                                            val jobs = wave.mapIndexed { slot, idx ->
+                                                val kIdx = slot % keyCount
+                                                async(Dispatchers.IO) {
+                                                    val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                                                    processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
                                                 }
                                             }
+                                            jobs.awaitAll()
                                         }
-                                        jobs.awaitAll()
                                     } else {
                                         // وضع آمن: مفتاح واحد ثابت حتى 429 ثم تبديل للمفتاح التالي
                                         for (idx in indices) {
