@@ -493,12 +493,13 @@ fun DashboardScreen(container: AppContainer) {
                                     val indices = rows.indices.drop(startIndex).toList()
                                     if (parallelMode) {
                                         // توازي متزامن: كل مفتاح يأخذ ملفًا واحدًا في نفس الدفعة، ولا ننتقل للدفعة التالية حتى تنتهي الدفعة الحالية
-                                        val keyCount = keys.size.coerceAtLeast(1)
+                                        val initialKeyCount = keys.size.coerceAtLeast(1)
+                                        var activeKeyIdxs = (0 until initialKeyCount).toList()
                                         var cursor = 0
                                         while (cursor < indices.size && !stopFlag.get()) {
                                             val wave = mutableListOf<Int>()
                                             var scan = cursor
-                                            while (wave.size < keyCount && scan < indices.size) {
+                                            while (wave.size < activeKeyIdxs.size && scan < indices.size) {
                                                 val idx = indices[scan]
                                                 val st = rows.getOrNull(idx)?.status
                                                 if (st != "ok") wave.add(idx)
@@ -507,13 +508,26 @@ fun DashboardScreen(container: AppContainer) {
                                             cursor = scan
                                             if (wave.isEmpty()) continue
                                             val jobs = wave.mapIndexed { slot, idx ->
-                                                val kIdx = slot % keyCount
+                                                val kIdx = activeKeyIdxs[slot % activeKeyIdxs.size]
                                                 async(Dispatchers.IO) {
                                                     val keyBlocked = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                                                     processIdx(idx, fixedKeyIndex = kIdx, keyBlockedModels = keyBlocked)
+                                                    val row = rows.getOrNull(idx)
+                                                    Triple(kIdx, row?.status == "ok", row?.status == "rate" || row?.code == "429")
                                                 }
                                             }
-                                            jobs.awaitAll()
+                                            val results = jobs.awaitAll()
+                                            val allRate = results.isNotEmpty() && results.all { !it.second && it.third }
+                                            if (allRate) {
+                                                stopFlag.set(true)
+                                                withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح أعطت 429 في نفس الدفعة" }
+                                                break
+                                            }
+                                            val okKeys = results.filter { it.second }.map { it.first }.distinct()
+                                            if (okKeys.isNotEmpty() && okKeys.size < activeKeyIdxs.size) {
+                                                activeKeyIdxs = okKeys
+                                                withContext(Dispatchers.Main) { statusMsg = "متابعة بالمفاتيح الناجحة فقط (${activeKeyIdxs.size})" }
+                                            }
                                         }
                                     } else {
                                         // وضع آمن: مفتاح واحد ثابت حتى 429 ثم تبديل للمفتاح التالي
