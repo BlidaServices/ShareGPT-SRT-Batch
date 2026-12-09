@@ -140,7 +140,6 @@ fun DashboardScreen(container: AppContainer) {
                 var last = 0
                 var line: String?
                 val re = Regex("""(\d{2}):(\d{2}):(\d{2})[,.]\d+""")
-                var n = 0
                 while (br.readLine().also { line = it } != null) {
                     val l = line ?: continue
                     if ("-->" in l) {
@@ -149,7 +148,6 @@ fun DashboardScreen(container: AppContainer) {
                             val (h,mm,s) = m.destructured
                             last = h.toInt()*3600 + mm.toInt()*60 + s.toInt()
                         }
-                        n++
                     }
                 }
                 last
@@ -175,9 +173,7 @@ fun DashboardScreen(container: AppContainer) {
                     if (ext in listOf("srt", "vtt", "txt")) {
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
                         val vid = name.substringBeforeLast('.').let { if (it.endsWith(".ar-orig")) it.removeSuffix(".ar-orig") else it }
-                        val dur = parseDurationSecFromUri(fileUri)
-                        val chunks = if (dur >= 3600) ((dur + 1799) / 1800) else 1
-                        items.add(FileRow(name = name, id = vid, uri = fileUri, durationSec = dur, chunksTotal = chunks, chunksDone = 0))
+                        items.add(FileRow(name = name, id = vid, uri = fileUri, durationSec = 0, chunksTotal = 1, chunksDone = 0))
                     }
                 }
             }
@@ -245,7 +241,19 @@ fun DashboardScreen(container: AppContainer) {
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilledTonalButton(onClick = { folderPicker.launch(null) }, enabled = !running) { Text("اختيار المجلد") }
-                            Button(onClick = { rows = scanFiles(); statusMsg = "تم اكتشاف ${rows.size} ملف" }, enabled = !running && folderUri != null) { Text("فحص") }
+                            Button(onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                withContext(Dispatchers.Main) { statusMsg = "جارٍ الفحص..." }
+                                val scanned = scanFiles()
+                                withContext(Dispatchers.Main) { rows = scanned; statusMsg = "تم اكتشاف ${scanned.size} ملف · جارٍ حساب المدد..." }
+                                val updated = scanned.map { r ->
+                                    val dur = parseDurationSecFromUri(r.uri)
+                                    val chunks = if (dur >= 3600) ((dur + 1799) / 1800) else 1
+                                    r.copy(durationSec = dur, chunksTotal = chunks)
+                                }
+                                withContext(Dispatchers.Main) { rows = updated; statusMsg = "تم اكتشاف ${updated.size} ملف (تم حساب المدد)" }
+                            }
+                        }, enabled = !running && folderUri != null) { Text("فحص") }
                         }
                     }
                 }
@@ -401,10 +409,10 @@ fun DashboardScreen(container: AppContainer) {
                                             prefs.edit().putInt(keyProgress, idx + 1).apply()
                                             return true
                                         }
-                                        val cues = parseSrtVtt(content)
-                                        val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else 0
+                                        val cues = runCatching { parseSrtVtt(content) }.getOrDefault(emptyList())
+                                        val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else (rowNow.durationSec)
                                         val doSplit = splitLong && durationSec >= 3600 && cues.isNotEmpty()
-                                        val chunkParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit) splitByDuration(cues, 1800) else emptyList()
+                                        val chunkParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit) runCatching { splitByDuration(cues, 1800) }.getOrDefault(emptyList()) else emptyList()
                                         val effectiveParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit && chunkParts.isNotEmpty()) chunkParts else listOf(content.take(30000) to (0 to durationSec))
                                         val totalChunks = effectiveParts.size
                                         withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء" else "بدء") } }
