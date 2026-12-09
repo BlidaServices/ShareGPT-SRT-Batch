@@ -45,7 +45,10 @@ data class FileRow(
     val status: String = "pending", // pending,running,ok,error,rate,quota
     val code: String = "",
     val detail: String = "",
-    val model: String = ""
+    val model: String = "",
+    val durationSec: Int = 0,
+    val chunksTotal: Int = 1,
+    val chunksDone: Int = 0
 )
 
 private data class ErrInfo(val code: String, val kind: String, val short: String)
@@ -110,6 +113,8 @@ fun DashboardScreen(container: AppContainer) {
     var parallelCountText by remember { mutableStateOf("4") }
     var splitByKey by remember { mutableStateOf(false) }
     var selectedKeyTab by remember { mutableStateOf(0) } // 0=all, 1..n = key index
+    var splitLong by remember { mutableStateOf(true) }
+    var sortByDuration by remember { mutableStateOf(false) } // false=asc, true toggle handled by button
 
     val allKeys = remember { mutableStateListOf<String>() }
     LaunchedEffect(Unit) { allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }
@@ -127,6 +132,29 @@ fun DashboardScreen(container: AppContainer) {
             cfg.edit().putString("treeUri", uri.toString()).apply()
             statusMsg = "تم اختيار المجلد"
         }
+    }
+
+    fun parseDurationSecFromUri(uri: Uri): Int {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { br ->
+                var last = 0
+                var line: String?
+                val re = Regex("""(\d{2}):(\d{2}):(\d{2})[,.]\d+""")
+                var n = 0
+                while (br.readLine().also { line = it } != null) {
+                    val l = line ?: continue
+                    if ("-->" in l) {
+                        val m = re.findAll(l).lastOrNull()
+                        if (m != null) {
+                            val (h,mm,s) = m.destructured
+                            last = h.toInt()*3600 + mm.toInt()*60 + s.toInt()
+                        }
+                        n++
+                    }
+                }
+                last
+            } ?: 0
+        }.getOrDefault(0)
     }
 
     fun scanFiles(): List<FileRow> {
@@ -147,7 +175,9 @@ fun DashboardScreen(container: AppContainer) {
                     if (ext in listOf("srt", "vtt", "txt")) {
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
                         val vid = name.substringBeforeLast('.').let { if (it.endsWith(".ar-orig")) it.removeSuffix(".ar-orig") else it }
-                        items.add(FileRow(name = name, id = vid, uri = fileUri))
+                        val dur = parseDurationSecFromUri(fileUri)
+                        val chunks = if (dur >= 3600) ((dur + 1799) / 1800) else 1
+                        items.add(FileRow(name = name, id = vid, uri = fileUri, durationSec = dur, chunksTotal = chunks, chunksDone = 0))
                     }
                 }
             }
@@ -259,6 +289,23 @@ fun DashboardScreen(container: AppContainer) {
                                 onClick = { splitByKey = !splitByKey },
                                 label = { Text(if (splitByKey) "عرض حسب المفتاح: مفعل" else "عرض حسب المفتاح") }
                             )
+                            FilterChip(
+                                selected = splitLong,
+                                onClick = { splitLong = !splitLong },
+                                label = { Text(if (splitLong) "تقسيم تلقائي: مفعل" else "تقسيم تلقائي: معطل") }
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(onClick = {
+                                val asc = rows.sortedBy { it.durationSec }
+                                rows = asc
+                                statusMsg = "تم الترتيب: من الأقصر للأطول"
+                            }, enabled = !running && rows.isNotEmpty()) { Text("ترتيب ↑ أقصر") }
+                            OutlinedButton(onClick = {
+                                val desc = rows.sortedByDescending { it.durationSec }
+                                rows = desc
+                                statusMsg = "تم الترتيب: من الأطول للأقصر"
+                            }, enabled = !running && rows.isNotEmpty()) { Text("ترتيب ↓ أطول") }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
@@ -348,145 +395,165 @@ fun DashboardScreen(container: AppContainer) {
                                         val rowNow = rows.getOrNull(idx) ?: return true
                                         if (rowNow.status == "ok") { return true }
                                         withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "running", code = "...", detail = "بدء", model = "") } }
-                                        val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.readText()?.take(30000).orEmpty() }.getOrDefault("")
+                                        val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.use { it.readText() }.orEmpty() }.getOrDefault("")
                                         if (content.isBlank()) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
                                             prefs.edit().putInt(keyProgress, idx + 1).apply()
                                             return true
                                         }
-                                        val fullPrompt = promptText + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + content
-                                        var sent = false
-                                        var skipFile = false
-                                        for (modelName in models) {
-                                            if (sent || skipFile || stopFlag.get()) break
-                                            if (fixedKeyIndex == null && blockedModels.contains(modelName)) continue
-                                            if (fixedKeyIndex != null && keyBlockedModels?.contains(modelName) == true) continue
-                                            var attempts = 0
-                                            val maxAttempts = keys.size * 3
-                                            while (!sent && !stopFlag.get() && attempts < maxAttempts) {
-                                                val pos = if (fixedKeyIndex != null) {
-                                                    fixedKeyIndex
-                                                } else {
-                                                    val avail = nextAvailableKey(modelName)
-                                                    if (avail == null) {
-                                                        blockedModels.add(modelName)
-                                                        val hasOther = models.any { !blockedModels.contains(it) }
-                                                        if (!hasOther) {
-                                                            stopFlag.set(true)
-                                                            withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
-                                                            return false
+                                        val cues = parseSrtVtt(content)
+                                        val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else 0
+                                        val doSplit = splitLong && durationSec >= 3600 && cues.isNotEmpty()
+                                        val chunkParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit) splitByDuration(cues, 1800) else emptyList()
+                                        val effectiveParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit && chunkParts.isNotEmpty()) chunkParts else listOf(content.take(30000) to (0 to durationSec))
+                                        val totalChunks = effectiveParts.size
+                                        withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء" else "بدء") } }
+
+                                        val answers = mutableListOf<String>()
+                                        var fileFailed = false
+                                        for ((chunkIndex, part) in effectiveParts.withIndex()) {
+                                            if (stopFlag.get() || fileFailed) break
+                                            val (chunkText, range) = part
+                                            val partHeader = if (totalChunks > 1) "\n\n[جزء ${chunkIndex+1}/$totalChunks من ${fmtSec(range.first)} إلى ${fmtSec(range.second)} — أجب فقط عن محتوى هذا الجزء]" else ""
+                                            val fullPrompt = promptText + partHeader + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + chunkText
+                                            var sent = false
+                                            for (modelName in models) {
+                                                if (sent || stopFlag.get() || fileFailed) break
+                                                if (fixedKeyIndex == null && blockedModels.contains(modelName)) continue
+                                                if (fixedKeyIndex != null && keyBlockedModels?.contains(modelName) == true) continue
+                                                var attempts = 0
+                                                val maxAttempts = keys.size * 3
+                                                while (!sent && !stopFlag.get() && attempts < maxAttempts) {
+                                                    val pos = if (fixedKeyIndex != null) {
+                                                        fixedKeyIndex
+                                                    } else {
+                                                        val avail = nextAvailableKey(modelName)
+                                                        if (avail == null) {
+                                                            blockedModels.add(modelName)
+                                                            val hasOther = models.any { !blockedModels.contains(it) }
+                                                            if (!hasOther) {
+                                                                stopFlag.set(true)
+                                                                withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
+                                                                return false
+                                                            }
+                                                            break
                                                         }
-                                                        break // جرّب نموذج آخر
+                                                        stickyKeyIndex.set(avail)
+                                                        avail
                                                     }
-                                                    stickyKeyIndex.set(avail)
-                                                    avail
-                                                }
-                                                val key = keys[Math.floorMod(pos, keys.size)]
-                                                val keyNum = Math.floorMod(pos, keys.size) + 1
-                                                attempts++
-                                                if (minInterval > 0) {
-                                                    if (fixedKeyIndex != null) {
-                                                        val gate = nextAllowedByKey.getOrPut(fixedKeyIndex) { java.util.concurrent.atomic.AtomicLong(0L) }
-                                                        while (true) {
-                                                            val now = System.currentTimeMillis()
-                                                            val prev = gate.get()
-                                                            val allowed = maxOf(now, prev)
-                                                            val waitMs = (allowed - now).coerceAtLeast(0)
-                                                            if (gate.compareAndSet(prev, allowed + minInterval)) {
+                                                    val key = keys[Math.floorMod(pos, keys.size)]
+                                                    val keyNum = Math.floorMod(pos, keys.size) + 1
+                                                    attempts++
+                                                    if (minInterval > 0) {
+                                                        if (fixedKeyIndex != null) {
+                                                            val gate = nextAllowedByKey.getOrPut(fixedKeyIndex) { java.util.concurrent.atomic.AtomicLong(0L) }
+                                                            while (true) {
+                                                                val now = System.currentTimeMillis()
+                                                                val prev = gate.get()
+                                                                val allowed = maxOf(now, prev)
+                                                                val waitMs = (allowed - now).coerceAtLeast(0)
+                                                                if (gate.compareAndSet(prev, allowed + minInterval)) {
+                                                                    if (waitMs > 0) delay(waitMs)
+                                                                    break
+                                                                }
+                                                            }
+                                                        } else {
+                                                            rateMutex.lock()
+                                                            try {
+                                                                val now = System.currentTimeMillis()
+                                                                val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                                nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
                                                                 if (waitMs > 0) delay(waitMs)
+                                                            } finally { rateMutex.unlock() }
+                                                        }
+                                                    }
+                                                    withContext(Dispatchers.Main) {
+                                                        statusMsg = "شغال ${doneCounter.get()}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
+                                                        val detailTxt = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks · مفتاح $keyNum/${keys.size}" else "مفتاح $keyNum/${keys.size}"
+                                                        updateRow(idx) { it.copy(status = "running", code = "...", detail = detailTxt, model = modelName) }
+                                                    }
+                                                    val full = StringBuilder()
+                                                    val err = runCatching {
+                                                        container.geminiChatService.streamChatResponse(apiKey = key, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
+                                                            .collect { chunk -> full.append(chunk) }
+                                                    }.exceptionOrNull()
+                                                    if (err == null && full.isNotBlank()) {
+                                                        answers.add(full.toString())
+                                                        withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "مفتاح $keyNum", code = "200", model = modelName) } }
+                                                        sent = true
+                                                        break
+                                                    } else {
+                                                        val info = classifyError(err ?: RuntimeException("empty response"))
+                                                        when (info.kind) {
+                                                            "rate" -> {
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> تبديل", model = modelName) } }
+                                                                if (fixedKeyIndex != null) {
+                                                                    keyBlockedModels?.add(modelName)
+                                                                    val hasOther = models.any { keyBlockedModels?.contains(it) != true }
+                                                                    if (!hasOther) {
+                                                                        withContext(Dispatchers.Main) { statusMsg = "مفتاح $keyNum توقف (429) - باقي المفاتيح تعمل" }
+                                                                        return false
+                                                                    }
+                                                                    break
+                                                                }
+                                                                exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
+                                                                val next = nextAvailableKey(modelName)
+                                                                if (next == null) {
+                                                                    blockedModels.add(modelName)
+                                                                    val hasOther = models.any { !blockedModels.contains(it) }
+                                                                    if (!hasOther) {
+                                                                        stopFlag.set(true)
+                                                                        withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
+                                                                        return false
+                                                                    }
+                                                                    break
+                                                                }
+                                                                stickyKeyIndex.set(next)
+                                                                continue
+                                                            }
+                                                            "badkey" -> {
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
+                                                                if (fixedKeyIndex != null) { return false }
+                                                                exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
+                                                                val next = nextAvailableKey(modelName)
+                                                                if (next == null) { blockedModels.add(modelName); break }
+                                                                stickyKeyIndex.set(next)
+                                                                continue
+                                                            }
+                                                            "notfound" -> {
+                                                                if (fixedKeyIndex != null) keyBlockedModels?.add(modelName) else blockedModels.add(modelName)
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
                                                                 break
                                                             }
-                                                        }
-                                                    } else {
-                                                        rateMutex.lock()
-                                                        try {
-                                                            val now = System.currentTimeMillis()
-                                                            val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                            nextAllowedAt = maxOf(now, nextAllowedAt) + minInterval
-                                                            if (waitMs > 0) delay(waitMs)
-                                                        } finally { rateMutex.unlock() }
-                                                    }
-                                                }
-                                                withContext(Dispatchers.Main) {
-                                                    statusMsg = "شغال ${doneCounter.get()}/${rows.size} · مفتاح $keyNum/${keys.size} · $modelName"
-                                                    updateRow(idx) { it.copy(status = "running", code = "...", detail = "مفتاح $keyNum/${keys.size}", model = modelName) }
-                                                }
-                                                val full = StringBuilder()
-                                                val err = runCatching {
-                                                    container.geminiChatService.streamChatResponse(apiKey = key, modelName = modelName, promptSystemInstruction = "", history = emptyList(), currentUserMessage = fullPrompt)
-                                                        .collect { chunk -> full.append(chunk) }
-                                                }.exceptionOrNull()
-                                                if (err == null && full.isNotBlank()) {
-                                                    val answer = full.toString()
-                                                    saveResultJson(context, tree, rowNow.id, answer)
-                                                    val d = doneCounter.incrementAndGet()
-                                                    prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
-                                                    withContext(Dispatchers.Main) {
-                                                        updateRow(idx) { it.copy(status = "ok", code = "200", detail = "مفتاح $keyNum", model = modelName) }
-                                                        statusMsg = "تم $d/${rows.size}"
-                                                    }
-                                                    sent = true
-                                                    break
-                                                } else {
-                                                    val info = classifyError(err ?: RuntimeException("empty response"))
-                                                    when (info.kind) {
-                                                        "rate" -> {
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "429 مفتاح $keyNum -> تبديل", model = modelName) } }
-                                                            if (fixedKeyIndex != null) {
-                                                                keyBlockedModels?.add(modelName)
-                                                                val hasOther = models.any { keyBlockedModels?.contains(it) != true }
-                                                                if (!hasOther) {
-                                                                    withContext(Dispatchers.Main) { statusMsg = "مفتاح $keyNum توقف (429) - باقي المفاتيح تعمل" }
-                                                                    return false
-                                                                }
-                                                                break // جرّب موديل آخر لهذا المفتاح
+                                                            "server" -> {
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خطأ خادم $keyNum - إعادة", model = modelName) } }
+                                                                continue
                                                             }
-                                                            // ثبّت على مفتاح حتى 429 ثم انتقل للمفتاح التالي (ولا تعُد لهذا المفتاح لنفس النموذج)
-                                                            exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
-                                                            val next = nextAvailableKey(modelName)
-                                                            if (next == null) {
-                                                                blockedModels.add(modelName)
-                                                                val hasOther = models.any { !blockedModels.contains(it) }
-                                                                if (!hasOther) {
-                                                                    stopFlag.set(true)
-                                                                    withContext(Dispatchers.Main) { statusMsg = "توقف: كل المفاتيح 429 لكل النماذج" }
-                                                                    return false
-                                                                }
-                                                                break // جرّب نموذج آخر
+                                                            else -> {
+                                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short.take(40), model = modelName) } }
+                                                                break
                                                             }
-                                                            stickyKeyIndex.set(next)
-                                                            continue // أعد المحاولة على نفس الملف بالمفتاح التالي
-                                                        }
-                                                        "badkey" -> {
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "مفتاح غير صالح $keyNum", model = modelName) } }
-                                                            if (fixedKeyIndex != null) { return false }
-                                                            exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(pos)
-                                                            val next = nextAvailableKey(modelName)
-                                                            if (next == null) { blockedModels.add(modelName); break }
-                                                            stickyKeyIndex.set(next)
-                                                            continue
-                                                        }
-                                                        "notfound" -> {
-                                                            if (fixedKeyIndex != null) keyBlockedModels?.add(modelName) else blockedModels.add(modelName)
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = "موديل غير متاح", model = modelName) } }
-                                                            break
-                                                        }
-                                                        "server" -> {
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "rate", code = info.code, detail = "خطأ خادم $keyNum - إعادة", model = modelName) } }
-                                                            continue
-                                                        }
-                                                        else -> {
-                                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = info.code, detail = info.short.take(40), model = modelName) } }
-                                                            break
                                                         }
                                                     }
                                                 }
                                             }
+                                            if (!sent) { fileFailed = true; break }
                                         }
-                                        if (!sent && !stopFlag.get() && !skipFile) {
+                                        if (!fileFailed && answers.size == effectiveParts.size && answers.isNotEmpty()) {
+                                            val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
+                                            saveResultJson(context, tree, rowNow.id, finalAnswer)
+                                            val d = doneCounter.incrementAndGet()
+                                            prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                            withContext(Dispatchers.Main) {
+                                                updateRow(idx) { it.copy(status = "ok", code = "200", detail = if (totalChunks>1) "تم ($totalChunks أجزاء)" else "تم", model = it.model, chunksDone = totalChunks, chunksTotal = totalChunks) }
+                                                statusMsg = "تم $d/${rows.size}"
+                                            }
+                                        } else if (!stopFlag.get()) {
                                             withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok" || r.status == "rate") r else r.copy(status = "error", detail = r.detail.ifBlank { "فشل" }) } }
+                                            prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                        } else {
+                                            prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
                                         }
-                                        prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
                                         return true
                                     }
 
@@ -594,17 +661,40 @@ fun DashboardScreen(container: AppContainer) {
                     else -> Triple(cs.surfaceContainerHigh, cs.onSurfaceVariant, "انتظار")
                 }
                 Card(colors = CardDefaults.cardColors(containerColor = bg), shape = RoundedCornerShape(14.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(28.dp).clip(CircleShape).background(fg.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
-                            Text("${index + 1}", style = MaterialTheme.typography.labelSmall, color = fg, fontWeight = FontWeight.Bold)
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(28.dp).clip(CircleShape).background(fg.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+                                Text("${index + 1}", style = MaterialTheme.typography.labelSmall, color = fg, fontWeight = FontWeight.Bold)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(row.id, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, color = fg)
+                                val durLabel = if (row.durationSec > 0) fmtSec(row.durationSec) else ""
+                                val sub = listOfNotNull(label, row.code.takeIf { it.isNotBlank() }, row.model.takeIf { it.isNotBlank() }, row.detail.takeIf { it.isNotBlank() }, durLabel.takeIf { it.isNotBlank() }).joinToString(" · ")
+                                Text(sub, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.85f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            StatusDot(row.status, cs)
                         }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(row.id, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, color = fg)
-                            val sub = listOf(label, row.code.takeIf { it.isNotBlank() }, row.model.takeIf { it.isNotBlank() }, row.detail.takeIf { it.isNotBlank() }).filterNotNull().joinToString(" · ")
-                            Text(sub, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.85f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (row.chunksTotal > 1) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(Modifier.fillMaxWidth().height(8.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                for (i in 0 until row.chunksTotal) {
+                                    val segColor = when {
+                                        row.status == "ok" || i < row.chunksDone -> Color(0xFF22C55E)
+                                        row.status == "running" && i == row.chunksDone -> Color(0xFFF59E0B)
+                                        row.status == "error" && i == row.chunksDone -> Color(0xFFEF4444)
+                                        else -> cs.outline.copy(alpha = 0.25f)
+                                    }
+                                    Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(segColor))
+                                }
+                            }
+                        } else if (row.status == "running" || row.status == "ok") {
+                            Spacer(Modifier.height(6.dp))
+                            val frac = if (row.status == "ok") 1f else 0.15f
+                            Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)).background(cs.outline.copy(alpha = 0.18f))) {
+                                Box(Modifier.fillMaxWidth(frac).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(if (row.status=="ok") Color(0xFF22C55E) else Color(0xFFF59E0B)))
+                            }
                         }
-                        StatusDot(row.status, cs)
                     }
                 }
             }
@@ -648,6 +738,104 @@ private fun StatCard(label: String, value: Int, color: androidx.compose.ui.graph
             Text(label, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
         }
     }
+}
+
+private data class CueLine(val startSec: Int, val endSec: Int, val text: String)
+
+private fun parseSrtVtt(content: String): List<CueLine> {
+    val lines = content.replace("\r","").lines()
+    val cues = mutableListOf<CueLine>()
+    val timeRe = Regex("""(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})""")
+    var i = 0
+    fun toSec(h:String,m:String,s:String)=h.toInt()*3600+m.toInt()*60+s.toInt()
+    while (i < lines.size) {
+        val l = lines[i]
+        val m = timeRe.find(l)
+        if (m != null) {
+            val g = m.groupValues
+            val st = toSec(g[1],g[2],g[3])
+            val en = toSec(g[5],g[6],g[7])
+            i++
+            val buf = StringBuilder()
+            while (i < lines.size) {
+                val t = lines[i].trimEnd()
+                if (t.isBlank()) { i++; break }
+                if (timeRe.containsMatchIn(t)) break
+                var clean = t.replace(Regex("""<\d{2}:\d{2}:\d{2}[.]\d{3}>"""),"")
+                clean = clean.replace("<c>","").replace("</c>","").trim()
+                if (clean.isNotBlank() && !clean.all { it.isDigit() }) {
+                    if (buf.isNotEmpty()) buf.append(' ')
+                    buf.append(clean)
+                }
+                i++
+            }
+            val tx = buf.toString().trim()
+            if (tx.isNotBlank()) cues.add(CueLine(st,en,tx))
+        } else i++
+    }
+    return cues
+}
+
+private fun fmtSec(sec: Int): String {
+    val h = sec/3600; val m=(sec%3600)/60; val s=sec%60
+    return "%02d:%02d:%02d".format(h,m,s)
+}
+
+private fun splitByDuration(cues: List<CueLine>, chunkSec: Int): List<Pair<String, Pair<Int,Int>>> {
+    if (cues.isEmpty()) return emptyList()
+    val out = mutableListOf<Pair<String, Pair<Int,Int>>>()
+    var cur = StringBuilder()
+    var chunkStart = cues.first().startSec
+    var lastEnd = cues.first().endSec
+    for (c in cues) {
+        val limit = chunkStart + chunkSec
+        if (c.startSec >= limit && cur.isNotEmpty()) {
+            out.add(cur.toString() to (chunkStart to lastEnd))
+            cur = StringBuilder()
+            chunkStart = c.startSec
+        }
+        cur.append('[').append(fmtSec(c.startSec)).append('-').append(fmtSec(c.endSec)).append("] ").append(c.text).append('\n')
+        lastEnd = maxOf(lastEnd, c.endSec)
+    }
+    if (cur.isNotEmpty()) out.add(cur.toString() to (chunkStart to lastEnd))
+    return out
+}
+
+private fun mergeGeminiJsonAnswers(parts: List<String>): String {
+    val items = mutableListOf<Any?>()
+    for (p in parts) {
+        var t = p.trim()
+        t = t.removePrefix("```json").removePrefix("```").trim()
+        if (t.endsWith("```")) t = t.removeSuffix("```").trim()
+        try {
+            val obj = org.json.JSONObject(t)
+            val arr = obj.optJSONArray("items")
+            if (arr != null) {
+                val clean = org.json.JSONArray()
+                for (i in 0 until arr.length()) clean.put(arr.get(i))
+                for (i in 0 until clean.length()) items.add(clean.get(i))
+            } else {
+                // maybe whole thing is array
+                val arr2 = org.json.JSONArray(t)
+                for (i in 0 until arr2.length()) items.add(arr2.get(i))
+            }
+        } catch (_: Exception) {
+            // try to extract json object
+            val m = Regex("""\{[\s\S]*\}""").find(t)?.value
+            if (m != null) {
+                try {
+                    val obj = org.json.JSONObject(m)
+                    val arr = obj.optJSONArray("items")
+                    if (arr != null) for (i in 0 until arr.length()) items.add(arr.get(i))
+                } catch (_: Exception) {}
+            }
+        }
+    }
+    val outArr = org.json.JSONArray()
+    for (it in items) outArr.put(it)
+    val root = org.json.JSONObject()
+    root.put("items", outArr)
+    return root.toString()
 }
 
 fun saveResultJson(context: android.content.Context, treeUri: Uri, id: String, answer: String) {
