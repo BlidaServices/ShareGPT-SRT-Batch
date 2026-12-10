@@ -92,16 +92,64 @@ fun DashboardScreen(container: AppContainer) {
     var rows by remember { mutableStateOf(listOf<FileRow>()) }
     var running by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("جاهز") }
-    val defaultPrompt = """أنت محلل محتوى تعليمي/دعوي. ستصلك تفريغ (SRT/VTT) لمقطع.
-أخرج JSON فقط بالشكل:
-{"items":[{"question":"...","answer_hint":"...","timestamps":["00:00:00"],"type":"...","l2":"...","seo_questions":["..."]}]}
-قواعد:
-- استخرج 5-10 أسئلة تغطي المحتوى.
-- نوّع الأسئلة: استفهامية/غير استفهامية، قصيرة/طويلة، سهلة/صعبة، مباشرة/غير مباشرة.
-- لكل سؤال اكتب 30-50 صيغة SEO مختلفة في seo_questions (تنويعات كلمات/ترتيب/لهجة/طول) بدون تكرار.
-- answer_hint موجز ودقيق ومبني على المقطع فقط.
-- timestamps من النص إن وجدت.
-- لا تضف أي نص خارج JSON.""" 
+    val defaultPrompt = """أنت محلل محتوى عربي متخصص في استخراج SEO من فيديوهات/بثوث يوتيوب اعتمادًا على (العنوان + الكابشن/SRT الموقّت).
+
+المهمة:
+حلّل المقطع المُعطى وأخرج نتيجة JSON فقط (بدون أي شرح خارج JSON) حسب المخطط أدناه.
+
+قواعد إلزامية:
+1) لا تخترع معلومات غير موجودة في الكابشن/العنوان.
+2) استخدم اللغة العربية الواضحة، واجعل الصياغة طبيعية وقابلة للبحث (SEO).
+3) لكل عنصر زمني يجب أن يكون هناك توقيت محدد (start_time و end_time) مأخوذ من الكابشن/SRT.
+4) صنّف كل عنصر زمني:
+   - item_type = "question": عندما يكون المحتوى يصلح كسؤال بحثي وله جواب واضح من الكابشن.
+   - item_type = "topic": عندما يكون المقطع مجرد موضوع/محور يتم التحدث عنه وليس سؤالًا وجوابًا.
+5) إذا كان item_type = "question":
+   - اكتب "text" بصيغة سؤال SEO واضح.
+   - املأ "answer_hint_from_caption" بملخص جواب قصير مستخرج من الكابشن.
+6) إذا كان item_type = "topic":
+   - اكتب "text" كعنوان/وصف موضوع واضح.
+   - اجعل "answer_hint_from_caption" = null (لا حاجة لجواب).
+7) التوقيتات يجب أن تكون سلسلة مترابطة بدون فجوات:
+   - رتّب timed_seo_items زمنيًا من البداية إلى النهاية.
+   - ممنوع القفز الزمني الكبير (مثل 10 دقائق، 20 دقيقة، نصف ساعة، ساعة).
+   - يجب أن يبدأ العنصر التالي عند نهاية العنصر السابق تقريبًا (فجوة مسموحة صغيرة جدًا بسبب فروقات SRT فقط، بحد أقصى 5 ثوانٍ).
+   - غطِّ المقطع كسلسلة متصلة قدر الإمكان من البداية إلى النهاية.
+   - إذا وُجد صمت/جزء بدون كابشن فعليًا، اذكر ذلك في coverage_notes ولا تترك قفزًا غير مبرر.
+8) استخرج SEO للعنوان وأعد صياغة العنوان إلى عدة أسئلة بحثية.
+9) اقترح عناوين مناسبة للمقطع اعتمادًا على الكابشن (عناوين قابلة للنشر/SEO).
+10) حلّل الكابشن واستخرج المواضيع/الكيانات البارزة في المقطع (مثل هاشتاغات/محاور) مع نسبة مئوية لكل عنصر.
+   - قد يكون العنصر: شخص، فرقة، طائفة، شركة، مجال، دولة، حزب، حدث، مناظرة، تجارة، منتج، فكرة، مكان، أو أي محور آخر ظاهر في المحتوى.
+   - لا تقيّد التصنيف بنوع واحد؛ استخرج ما هو بارز فعلًا في الكابشن.
+   - لكل عنصر اذكر النوع (topic_type) بشكل مختصر وواضح.
+   - اجعل النسب نسب حضور/هيمنة تقريبية داخل المقطع.
+   - اجعل مجموع النسب = 100% (قرّب الأرقام عند الحاجة).
+11) إذا لم تتوفر معلومة، ضع null أو [] حسب الحقل.
+12) أخرج JSON صالحًا فقط، بدون أي نص إضافي.
+
+المخطط المطلوب:
+{
+  "video_id": "string",
+  "channel_name": "string",
+  "duration_seconds": 0,
+  "original_title": "string",
+  "title_seo": "string",
+  "title_seo_questions": ["string"],
+  "suggested_titles_from_caption": ["string"],
+  "dominant_topics": [{"topic":"string","topic_type":"string","percentage":0,"evidence_keywords":["string"]}],
+  "timed_seo_items": [{"item_type":"question|topic","text":"string","start_time":"HH:MM:SS","end_time":"HH:MM:SS","answer_hint_from_caption":"string or null","keywords":["string"]}],
+  "coverage_notes": "string or null",
+  "hashtags": ["string"]
+}
+
+قيود الجودة:
+- title_seo_questions: من 3 إلى 7 أسئلة.
+- suggested_titles_from_caption: من 5 إلى 10 عناوين.
+- dominant_topics: من 3 إلى 8 عناصر مرتبة تنازليًا حسب النسبة.
+- timed_seo_items: سلسلة زمنية متصلة تغطي المقطع بدون فجوات كبيرة أو قفزات.
+- لا تكرار حرفي في الأسئلة/العناوين/العناصر الزمنية.
+- answer_hint_from_caption يكون نصًا عندما item_type = "question"، وnull عندما item_type = "topic"."""
+
     var promptText by remember { mutableStateOf(cfg.getString("prompt", null) ?: defaultPrompt) }
     var rpmText by remember { mutableStateOf("0") }
     var showModels by remember { mutableStateOf(false) }
@@ -905,39 +953,54 @@ private fun splitByDuration(cues: List<CueLine>, chunkSec: Int): List<Pair<Strin
     return out
 }
 
+private fun extractJsonObjectSafe(text: String): org.json.JSONObject? {
+    var t = text.trim()
+    t = t.removePrefix("```json").removePrefix("```").trim()
+    if (t.endsWith("```")) t = t.removeSuffix("```").trim()
+    try { return org.json.JSONObject(t) } catch (_: Exception) {}
+    val start = t.indexOf('{')
+    val end = t.lastIndexOf('}')
+    if (start >= 0 && end > start) {
+        try { return org.json.JSONObject(t.substring(start, end + 1)) } catch (_: Exception) {}
+    }
+    return null
+}
+
 private fun mergeGeminiJsonAnswers(parts: List<String>): String {
+    val objs = parts.mapNotNull { extractJsonObjectSafe(it) }
+    if (objs.isEmpty()) return parts.firstOrNull().orEmpty()
+    if (objs.size == 1) return objs.first().toString()
+
+    // If results are SEO schema (timed_seo_items) merge them, else merge items.
+    val hasTimed = objs.any { it.has("timed_seo_items") }
+    if (hasTimed) {
+        val base = org.json.JSONObject(objs.first().toString())
+        val mergedTimed = org.json.JSONArray()
+        val seen = HashSet<String>()
+        for (o in objs) {
+            val arr = o.optJSONArray("timed_seo_items") ?: continue
+            for (i in 0 until arr.length()) {
+                val it = arr.optJSONObject(i) ?: continue
+                val key = listOf(it.optString("start_time"), it.optString("end_time"), it.optString("text"), it.optString("item_type")).joinToString("|")
+                if (seen.add(key)) mergedTimed.put(it)
+            }
+        }
+        base.put("timed_seo_items", mergedTimed)
+        val notes = objs.mapNotNull { it.optString("coverage_notes").takeIf { n -> n.isNotBlank() && n != "null" } }
+        if (notes.isNotEmpty()) base.put("coverage_notes", ("Merged ${objs.size} chunks. " + notes.joinToString(" | ")).take(1200))
+        return base.toString()
+    }
+
     val items = mutableListOf<Any?>()
-    for (p in parts) {
-        var t = p.trim()
-        t = t.removePrefix("```json").removePrefix("```").trim()
-        if (t.endsWith("```")) t = t.removeSuffix("```").trim()
-        try {
-            val obj = org.json.JSONObject(t)
-            val arr = obj.optJSONArray("items")
-            if (arr != null) {
-                val clean = org.json.JSONArray()
-                for (i in 0 until arr.length()) clean.put(arr.get(i))
-                for (i in 0 until clean.length()) items.add(clean.get(i))
-            } else {
-                // maybe whole thing is array
-                val arr2 = org.json.JSONArray(t)
-                for (i in 0 until arr2.length()) items.add(arr2.get(i))
-            }
-        } catch (_: Exception) {
-            // try to extract json object
-            val m = Regex("""\{[\s\S]*\}""").find(t)?.value
-            if (m != null) {
-                try {
-                    val obj = org.json.JSONObject(m)
-                    val arr = obj.optJSONArray("items")
-                    if (arr != null) for (i in 0 until arr.length()) items.add(arr.get(i))
-                } catch (_: Exception) {}
-            }
+    for (obj in objs) {
+        val arr = obj.optJSONArray("items")
+        if (arr != null) {
+            for (i in 0 until arr.length()) items.add(arr.get(i))
         }
     }
     val outArr = org.json.JSONArray()
     for (it in items) outArr.put(it)
-    val root = org.json.JSONObject()
+    val root = org.json.JSONObject(objs.first().toString())
     root.put("items", outArr)
     return root.toString()
 }
