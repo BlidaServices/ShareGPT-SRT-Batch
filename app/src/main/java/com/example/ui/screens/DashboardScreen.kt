@@ -491,14 +491,18 @@ fun DashboardScreen(container: AppContainer) {
                                             val hasAnswers = answers.isNotEmpty()
                                             if (!fileFailed && hasAnswers) {
                                                 val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
-                                                val saved = saveResultJson(context, tree, rowNow.id, finalAnswer)
-                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = if (saved) "ok" else "error", code = if (saved) "OK" else "SAVE", detail = if (saved) "حُفظ json (${answers.size} جزء)" else "فشل الحفظ", chunksDone = totalChunks) } }
-                                                if (saved) {
-                                                    doneCounter.incrementAndGet()
-                                                    prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                                saveResultJson(context, tree, rowNow.id, finalAnswer)
+                                                val d = doneCounter.incrementAndGet()
+                                                prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                                withContext(Dispatchers.Main) {
+                                                    updateRow(idx) { it.copy(status = "ok", code = "200", detail = if (totalChunks > 1) "تم ($totalChunks أجزاء)" else "تم", chunksDone = totalChunks, chunksTotal = totalChunks) }
+                                                    statusMsg = "تم $d/${rows.size}"
                                                 }
-                                            } else if (!fileFailed) {
-                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "رد فارغ") } }
+                                            } else if (!stopFlag.get()) {
+                                                withContext(Dispatchers.Main) { updateRow(idx) { r -> if (r.status == "ok") r else r.copy(status = "error", code = "ERR", detail = r.detail.ifBlank { "فشل" }) } }
+                                                prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
+                                            } else {
+                                                prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
                                             }
                                             return@processIdx true
                                         }
