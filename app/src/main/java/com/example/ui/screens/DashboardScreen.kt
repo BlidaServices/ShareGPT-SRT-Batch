@@ -307,15 +307,25 @@ fun DashboardScreen(container: AppContainer) {
                             FilledTonalButton(onClick = { folderPicker.launch(null) }, enabled = !running) { Text("اختيار المجلد") }
                             Button(onClick = {
                             scope.launch(Dispatchers.IO) {
+                                val treeNow = folderUri ?: return@launch
                                 withContext(Dispatchers.Main) { statusMsg = "جارٍ الفحص..." }
                                 val scanned = scanFiles()
-                                withContext(Dispatchers.Main) { rows = scanned; statusMsg = "تم اكتشاف ${scanned.size} ملف · جارٍ حساب المدد..." }
+                                val existing = loadExistingResultIds(context, treeNow)
+                                withContext(Dispatchers.Main) {
+                                    rows = scanned.map { r -> if (r.id in existing) r.copy(status = "ok", code = "200", detail = "موجود مسبقًا") else r }
+                                    statusMsg = "تم اكتشاف ${scanned.size} ملف · جارٍ حساب المدد..."
+                                }
                                 val updated = scanned.map { r ->
                                     val dur = parseDurationSecFromUri(r.uri)
                                     val chunks = if (dur >= 3600) ((dur + 1799) / 1800) else 1
-                                    r.copy(durationSec = dur, chunksTotal = chunks)
+                                    val base = r.copy(durationSec = dur, chunksTotal = chunks)
+                                    if (r.id in existing) base.copy(status = "ok", code = "200", detail = "موجود مسبقًا", chunksDone = chunks) else base
                                 }
-                                withContext(Dispatchers.Main) { rows = updated; statusMsg = "تم اكتشاف ${updated.size} ملف (تم حساب المدد)" }
+                                withContext(Dispatchers.Main) {
+                                    rows = updated
+                                    val okCount = updated.count { it.status == "ok" }
+                                    statusMsg = "تم اكتشاف ${updated.size} ملف (ناجح مسبقًا: $okCount)"
+                                }
                             }
                         }, enabled = !running && folderUri != null) { Text("فحص") }
                         }
@@ -484,11 +494,11 @@ fun DashboardScreen(container: AppContainer) {
                                 running = true
                                 statusMsg = "جارٍ المعالجة..."
                                 val keyProgress = "progress_dashboard_${tree}"
-                                val startIndex = prefs.getInt(keyProgress, 0).coerceIn(0, rows.size)
+                                val startIndex = rows.indexOfFirst { it.status != "ok" }.let { if (it >= 0) it else rows.size }
                                 scope.launch(Dispatchers.IO) {
                                     val rateMutex = Mutex()
                                     var nextAllowedAt = 0L
-                                    val doneCounter = AtomicInteger(0)
+                                    val doneCounter = AtomicInteger(rows.count { it.status == "ok" })
 
                                     val blockedModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
                                     val stickyKeyIndex = AtomicInteger(0) // مفتاح حالي ثابت حتى يصيب 429
@@ -546,7 +556,7 @@ fun DashboardScreen(container: AppContainer) {
                                                     answers.add(answer)
                                                 }.exceptionOrNull()
                                                 if (err == null) {
-                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "تم", code = "200", model = modelName) } }
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
                                                 } else {
                                                     val msg = (err.message ?: "error").take(120)
                                                     withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "ERR", detail = msg, model = modelName) } }
@@ -1054,6 +1064,37 @@ private fun mergeGeminiJsonAnswers(parts: List<String>): String {
     val root = org.json.JSONObject(objs.first().toString())
     root.put("items", outArr)
     return root.toString()
+}
+
+fun loadExistingResultIds(context: android.content.Context, treeUri: Uri): Set<String> {
+    return runCatching {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        var resultsFolderId: String? = null
+        context.contentResolver.query(childrenUri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (c.moveToNext()) {
+                val n = if (nIdx >= 0) c.getString(nIdx) else null
+                val m = if (mIdx >= 0) c.getString(mIdx) else null
+                val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                if (n == "SRT_QA_results" && m == DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
+            }
+        }
+        if (resultsFolderId == null) return@runCatching emptySet<String>()
+        val targetFolderUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId)
+        val targetChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, DocumentsContract.getDocumentId(targetFolderUri))
+        val out = mutableSetOf<String>()
+        context.contentResolver.query(targetChildren, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+            val nIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            while (c.moveToNext()) {
+                val n = if (nIdx >= 0) c.getString(nIdx) else null
+                if (n != null && n.endsWith(".json", true)) out.add(n.removeSuffix(".json").removeSuffix(".JSON"))
+            }
+        }
+        out
+    }.getOrDefault(emptySet())
 }
 
 fun saveResultJson(context: android.content.Context, treeUri: Uri, id: String, answer: String) {
