@@ -170,6 +170,8 @@ fun DashboardScreen(container: AppContainer) {
     var selectedKeyTab by remember { mutableStateOf(0) } // 0=all, 1..n = key index
     var splitLong by remember { mutableStateOf(true) }
     var sortByDuration by remember { mutableStateOf(false) } // false=asc, true toggle handled by button
+    var smartRolling by remember { mutableStateOf(cfg.getBoolean("smart_rolling", true)) }
+    var staggerSecText by remember { mutableStateOf(cfg.getString("stagger_sec", "3") ?: "3") }
 
     var provider by remember { mutableStateOf(cfg.getString("provider", "GEMINI") ?: "GEMINI") } // GEMINI | DUCKAI
     var duckBaseUrl by remember { mutableStateOf(cfg.getString("duck_base", "http://127.0.0.1:8080/v1") ?: "http://127.0.0.1:8080/v1") }
@@ -396,6 +398,16 @@ fun DashboardScreen(container: AppContainer) {
                                 onClick = { splitLong = !splitLong },
                                 label = { Text(if (splitLong) "تقسيم تلقائي: مفعل" else "تقسيم تلقائي: معطل") }
                             )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
+                                selected = smartRolling,
+                                onClick = { smartRolling = !smartRolling; cfg.edit().putBoolean("smart_rolling", smartRolling).apply() },
+                                label = { Text(if (smartRolling) "وضع ذكي متدرج: مفعل" else "وضع ذكي متدرج: معطل") }
+                            )
+                            if (smartRolling) {
+                                OutlinedTextField(value = staggerSecText, onValueChange = { staggerSecText = it.filter(Char::isDigit).take(2); cfg.edit().putString("stagger_sec", staggerSecText).apply() }, label = { Text("فاصل البدء (ث)") }, modifier = Modifier.width(120.dp), singleLine = true)
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedButton(onClick = {
@@ -755,6 +767,38 @@ fun DashboardScreen(container: AppContainer) {
                                                 withContext(Dispatchers.Main) { statusMsg = "متابعة بالمفاتيح الناجحة فقط (${activeKeyIdxs.size})" }
                                             }
                                         }
+                                    } else if (smartRolling) {
+                                        // وضع ذكي متدرج: يبدأ ملفًا ثم يضيف آخر بعد فاصل، ويحترم حد التوازي
+                                        val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(1, 60)) * 1000L
+                                        val maxConcurrent = if (provider == "DUCKAI") 2 else 2
+                                        val sem = java.util.concurrent.Semaphore(maxConcurrent)
+                                        val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+                                        for (idx in indices) {
+                                            if (stopFlag.get()) break
+                                            // انتظر فتحة متاحة (إذا اكتمل ملف سابق ستتوفر)
+                                            while (!stopFlag.get()) {
+                                                val acquired = sem.tryAcquire()
+                                                if (acquired) break
+                                                delay(300)
+                                            }
+                                            if (stopFlag.get()) { break }
+                                            val job = async(Dispatchers.IO) {
+                                                try {
+                                                    processIdx(idx)
+                                                } finally {
+                                                    sem.release()
+                                                }
+                                            }
+                                            jobs.add(job)
+                                            if (idx != indices.last()) {
+                                                var waited = 0L
+                                                while (waited < staggerMs && !stopFlag.get()) {
+                                                    delay(minOf(300L, staggerMs - waited))
+                                                    waited += 300L
+                                                }
+                                            }
+                                        }
+                                        jobs.awaitAll()
                                     } else {
                                         // وضع آمن: مفتاح واحد ثابت حتى 429 ثم تبديل للمفتاح التالي
                                         for (idx in indices) {
