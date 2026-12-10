@@ -105,10 +105,10 @@ fun DashboardScreen(container: AppContainer) {
    - item_type = "question": عندما يكون المحتوى يصلح كسؤال بحثي وله جواب واضح من الكابشن.
    - item_type = "topic": عندما يكون المقطع مجرد موضوع/محور يتم التحدث عنه وليس سؤالًا وجوابًا.
 5) إذا كان item_type = "question":
-   - اكتب "text" بصيغة سؤال SEO واضح.
+   - اكتب "text" بصيغة سؤال SEO واضح ومباشر عن المسألة نفسها.
    - املأ "answer_hint_from_caption" بملخص جواب قصير مستخرج من الكابشن.
 6) إذا كان item_type = "topic":
-   - اكتب "text" كعنوان/وصف موضوع واضح.
+   - اكتب "text" كعنوان/وصف موضوع واضح (صالح كفصل).
    - اجعل "answer_hint_from_caption" = null (لا حاجة لجواب).
 7) التوقيتات يجب أن تكون سلسلة مترابطة بدون فجوات:
    - رتّب timed_seo_items زمنيًا من البداية إلى النهاية.
@@ -125,7 +125,10 @@ fun DashboardScreen(container: AppContainer) {
    - اجعل النسب نسب حضور/هيمنة تقريبية داخل المقطع.
    - اجعل مجموع النسب = 100% (قرّب الأرقام عند الحاجة).
 11) إذا لم تتوفر معلومة، ضع null أو [] حسب الحقل.
-12) أخرج JSON صالحًا فقط، بدون أي نص إضافي.
+12) ممنوع في حقول SEO والفصول ذكر "المتحدث/الشيخ/المقدم/القارئ/يقول المتحدث/كما يشرح المتحدث" أو أي صياغة تدور حول المتحدث. صِغ المسألة أو السؤال أو عنوان الفصل مباشرة وبشكل قابل للبحث (مثال جيد: "ما معنى قوله تعالى وهو معكم أينما كنتم؟" / "الفرق بين معية الله العامة والخاصة" — مثال سيئ: "كيف يشرح المتحدث معنى...").
+13) أنشئ فصولًا (chapters) للمقطع: كل فصل = عنوان قصير مناسب لفصول يوتيوب + start_time. اجعل الفصول تغطي المقطع بالتسلسل وتعكس نفس محاور/مسائل timed_seo_items (يمكن أن تطابقها 1:1 أو تجمع عناصر قريبة). عناوين الفصول يجب أن تكون مباشرة عن المسألة (سؤال/موضوع) بدون ذكر المتحدث.
+14) اجعل timed_seo_items.text مناسبًا أيضًا كعنوان فصل/قسم (واضح، مباشر، قابل للبحث).
+15) أخرج JSON صالحًا فقط، بدون أي نص إضافي.
 
 المخطط المطلوب:
 {
@@ -137,6 +140,7 @@ fun DashboardScreen(container: AppContainer) {
   "title_seo_questions": ["string"],
   "suggested_titles_from_caption": ["string"],
   "dominant_topics": [{"topic":"string","topic_type":"string","percentage":0,"evidence_keywords":["string"]}],
+  "chapters": [{"title":"string","start_time":"HH:MM:SS","end_time":"HH:MM:SS"}],
   "timed_seo_items": [{"item_type":"question|topic","text":"string","start_time":"HH:MM:SS","end_time":"HH:MM:SS","answer_hint_from_caption":"string or null","keywords":["string"]}],
   "coverage_notes": "string or null",
   "hashtags": ["string"]
@@ -146,9 +150,12 @@ fun DashboardScreen(container: AppContainer) {
 - title_seo_questions: من 3 إلى 7 أسئلة.
 - suggested_titles_from_caption: من 5 إلى 10 عناوين.
 - dominant_topics: من 3 إلى 8 عناصر مرتبة تنازليًا حسب النسبة.
-- timed_seo_items: سلسلة زمنية متصلة تغطي المقطع بدون فجوات كبيرة أو قفزات.
+- chapters: تغطي المقطع كاملًا بالتسلسل، عناوين مباشرة قابلة للبحث (بدون ذكر المتحدث).
+- timed_seo_items: سلسلة زمنية متصلة تغطي المقطع بدون فجوات كبيرة أو قفزات، وصيغتها صالحة كفصول/عناوين مسائل.
 - لا تكرار حرفي في الأسئلة/العناوين/العناصر الزمنية.
-- answer_hint_from_caption يكون نصًا عندما item_type = "question"، وnull عندما item_type = "topic"."""
+- answer_hint_from_caption يكون نصًا عندما item_type = "question"، وnull عندما item_type = "topic".
+
+حلّل هذا المقطع وأعد JSON فقط حسب المخطط المطلوب."""
 
     var promptText by remember { mutableStateOf(cfg.getString("prompt", null) ?: defaultPrompt) }
     var rpmText by remember { mutableStateOf("0") }
