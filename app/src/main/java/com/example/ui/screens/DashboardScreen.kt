@@ -116,6 +116,13 @@ fun DashboardScreen(container: AppContainer) {
     var splitLong by remember { mutableStateOf(true) }
     var sortByDuration by remember { mutableStateOf(false) } // false=asc, true toggle handled by button
 
+    var provider by remember { mutableStateOf(cfg.getString("provider", "GEMINI") ?: "GEMINI") } // GEMINI | DUCKAI
+    var duckBaseUrl by remember { mutableStateOf(cfg.getString("duck_base", "http://127.0.0.1:8080/v1") ?: "http://127.0.0.1:8080/v1") }
+    var duckModel by remember { mutableStateOf(cfg.getString("duck_model", "gpt-6-luna") ?: "gpt-6-luna") }
+    var duckModels by remember { mutableStateOf(listOf<String>()) }
+    var duckModelsLoading by remember { mutableStateOf(false) }
+    var showDuckModels by remember { mutableStateOf(false) }
+
     val allKeys = remember { mutableStateListOf<String>() }
     LaunchedEffect(Unit) { allKeys.clear(); allKeys.addAll(container.encryptedKeyManager.getApiKeys()) }
     var selectedKeyIdxs by remember { mutableStateOf(setOf<Int>()) }
@@ -274,12 +281,44 @@ fun DashboardScreen(container: AppContainer) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("التحكم", fontWeight = FontWeight.Bold)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM (0=بدون)") }, modifier = Modifier.width(130.dp), singleLine = true)
-                            val keysLabel = when {
-                                selectedKeyIdxs.isEmpty() -> "المفاتيح: الكل (${allKeys.size})"
-                                else -> "المفاتيح: ${selectedKeyIdxs.size}/${allKeys.size}"
+                            FilterChip(selected = provider == "GEMINI", onClick = { provider = "GEMINI"; cfg.edit().putString("provider", provider).apply() }, label = { Text("Gemini") })
+                            FilterChip(selected = provider == "DUCKAI", onClick = { provider = "DUCKAI"; cfg.edit().putString("provider", provider).apply() }, label = { Text("Duck.ai (محلي)") })
+                        }
+                        if (provider == "DUCKAI") {
+                            OutlinedTextField(value = duckBaseUrl, onValueChange = { duckBaseUrl = it; cfg.edit().putString("duck_base", it).apply() }, label = { Text("Duck Base URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(value = duckModel, onValueChange = { duckModel = it; cfg.edit().putString("duck_model", it).apply() }, label = { Text("موديل Duck") }, modifier = Modifier.weight(1f), singleLine = true)
+                                OutlinedButton(onClick = {
+                                    duckModelsLoading = true
+                                    statusMsg = "جلب النماذج..."
+                                    scope.launch {
+                                        runCatching { com.example.data.duck.DuckAiClient.fetchModels(duckBaseUrl) }
+                                            .onSuccess { list -> duckModels = list; showDuckModels = list.isNotEmpty(); statusMsg = "تم جلب ${list.size} نموذج" }
+                                            .onFailure { e -> statusMsg = "فشل جلب النماذج: ${e.message?.take(120)}" }
+                                        duckModelsLoading = false
+                                    }
+                                }, enabled = !duckModelsLoading) { Text(if (duckModelsLoading) "..." else "عرض النماذج") }
                             }
-                            OutlinedButton(onClick = { showKeys = !showKeys; showModels = false }) { Text(keysLabel, maxLines = 1) }
+                            if (showDuckModels && duckModels.isNotEmpty()) {
+                                Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainer), shape = RoundedCornerShape(12.dp)) {
+                                    Column(Modifier.padding(10.dp).heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                                        duckModels.forEach { m ->
+                                            TextButton(onClick = { duckModel = m; cfg.edit().putString("duck_model", m).apply(); showDuckModels = false }) { Text(m) }
+                                        }
+                                    }
+                                }
+                            }
+                            Text("تقسيم ذكي لملفات SRT/VTT حسب حد Duck (~16000 حرف/طلب، مع هامش البرومبت).", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM (0=بدون)") }, modifier = Modifier.width(130.dp), singleLine = true)
+                            if (provider == "GEMINI") {
+                                val keysLabel = when {
+                                    selectedKeyIdxs.isEmpty() -> "المفاتيح: الكل (${allKeys.size})"
+                                    else -> "المفاتيح: ${selectedKeyIdxs.size}/${allKeys.size}"
+                                }
+                                OutlinedButton(onClick = { showKeys = !showKeys; showModels = false }) { Text(keysLabel, maxLines = 1) }
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             FilterChip(
@@ -316,8 +355,10 @@ fun DashboardScreen(container: AppContainer) {
                             }, enabled = !running && rows.isNotEmpty()) { Text("ترتيب ↓ أطول") }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
-                            OutlinedButton(onClick = { showModels = !showModels; showKeys = false }) { Text(mlabel, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            if (provider == "GEMINI") {
+                                val mlabel = if (selectedModels.isEmpty()) "النموذج: ${defaultModel.ifBlank { "gemini-2.5-flash" }}" else "نماذج: ${selectedModels.size}"
+                                OutlinedButton(onClick = { showModels = !showModels; showKeys = false }) { Text(mlabel, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            }
                             TextButton(onClick = { showPrompt = !showPrompt }) { Text(if (showPrompt) "إخفاء البرومبت" else "البرومبت") }
                         }
 
@@ -367,8 +408,8 @@ fun DashboardScreen(container: AppContainer) {
                             Button(onClick = {
                                 if (rows.isEmpty()) { statusMsg = "افحص المجلد أولاً"; return@Button }
                                 val keys = if (selectedKeyIdxs.isEmpty()) allKeys.toList() else selectedKeyIdxs.sorted().mapNotNull { allKeys.getOrNull(it) }
-                                if (keys.isEmpty()) { statusMsg = "لا توجد مفاتيح"; return@Button }
-                                val models = if (selectedModels.isNotEmpty()) selectedModels.toList() else listOf(defaultModel.ifBlank { "gemini-2.5-flash" })
+                                if (provider == "GEMINI" && keys.isEmpty()) { statusMsg = "لا توجد مفاتيح"; return@Button }
+                                val models = if (provider == "DUCKAI") listOf(duckModel.ifBlank { "gpt-6-luna" }) else (if (selectedModels.isNotEmpty()) selectedModels.toList() else listOf(defaultModel.ifBlank { "gemini-2.5-flash" }))
                                 val rpm = rpmText.toIntOrNull()?.coerceAtLeast(0) ?: 0
                                 val minInterval = if (rpm > 0) 60_000L / rpm else 0L
                                 val tree = folderUri ?: return@Button
@@ -411,6 +452,53 @@ fun DashboardScreen(container: AppContainer) {
                                         }
                                         val cues = runCatching { parseSrtVtt(content) }.getOrDefault(emptyList())
                                         val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else (rowNow.durationSec)
+
+                                        if (provider == "DUCKAI") {
+                                            val baseText = if (cues.isNotEmpty()) {
+                                                cues.joinToString("\n") { c -> "[${fmtSec(c.startSec)}-${fmtSec(c.endSec)}] ${c.text}" }
+                                            } else content
+                                            val promptOverhead = promptText.length + 300
+                                            val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
+                                            val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
+                                            val totalChunks = parts.size.coerceAtLeast(1)
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
+                                            val answers = mutableListOf<String>()
+                                            var fileFailed = false
+                                            for ((chunkIndex, chunkText) in parts.withIndex()) {
+                                                if (stopFlag.get() || fileFailed) break
+                                                val partHeader = if (totalChunks > 1) "\n\n[جزء ${chunkIndex+1}/$totalChunks — أجب فقط عن محتوى هذا الجزء]" else ""
+                                                val fullPrompt = promptText + partHeader + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + chunkText
+                                                val modelName = duckModel.ifBlank { "gpt-6-luna" }
+                                                withContext(Dispatchers.Main) {
+                                                    statusMsg = "شغال ${doneCounter.get()}/${rows.size} · Duck.ai · $modelName"
+                                                    updateRow(idx) { it.copy(status = "running", code = "...", detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks · Duck" else "Duck · $modelName", model = modelName) }
+                                                }
+                                                val err = runCatching {
+                                                    val answer = com.example.data.duck.DuckAiClient.chatCompletion(duckBaseUrl, modelName, fullPrompt)
+                                                    if (answer.isBlank()) error("Empty response")
+                                                    answers.add(answer)
+                                                }.exceptionOrNull()
+                                                if (err == null) {
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "تم", code = "200", model = modelName) } }
+                                                } else {
+                                                    val msg = (err.message ?: "error").take(120)
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "ERR", detail = msg, model = modelName) } }
+                                                    fileFailed = true
+                                                    break
+                                                }
+                                                if (totalChunks > 1 && chunkIndex < parts.lastIndex) delay(1200)
+                                            }
+                                            if (!fileFailed && answers.isNotEmpty()) {
+                                                val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
+                                                val saved = saveResultJson(context, tree, rowNow.id, finalAnswer)
+                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = if (saved) "ok" else "error", code = if (saved) "OK" else "SAVE", detail = if (saved) "حُفظ json (${answers.size} جزء)" else "فشل الحفظ", chunksDone = totalChunks) } }
+                                                if (saved) { doneCounter.incrementAndGet(); prefs.edit().putInt(keyProgress, idx + 1).apply() }
+                                            } else if (!fileFailed && answers.isEmpty()) {
+                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "رد فارغ") } }
+                                            }
+                                            return@processIdx true
+                                        }
+
                                         val doSplit = splitLong && durationSec >= 3600 && cues.isNotEmpty()
                                         val chunkParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit) runCatching { splitByDuration(cues, 1800) }.getOrDefault(emptyList()) else emptyList()
                                         val effectiveParts: List<Pair<String, Pair<Int,Int>>> = if (doSplit && chunkParts.isNotEmpty()) chunkParts else listOf(content.take(30000) to (0 to durationSec))
