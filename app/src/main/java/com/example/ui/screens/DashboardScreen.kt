@@ -772,7 +772,7 @@ fun DashboardScreen(container: AppContainer) {
                                         val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(1, 60)) * 1000L
                                         val maxConcurrent = if (provider == "DUCKAI") 2 else 2
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
-                                        val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+                                        val jobs = mutableListOf<kotlinx.coroutines.Deferred<Boolean>>()
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
                                             // انتظر فتحة متاحة (إذا اكتمل ملف سابق ستتوفر)
