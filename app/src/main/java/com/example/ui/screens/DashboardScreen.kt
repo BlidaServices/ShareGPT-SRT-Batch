@@ -488,12 +488,16 @@ fun DashboardScreen(container: AppContainer) {
                                                 }
                                                 if (totalChunks > 1 && chunkIndex < parts.lastIndex) delay(1200)
                                             }
-                                            if (!fileFailed && answers.isNotEmpty()) {
+                                            val hasAnswers = answers.isNotEmpty()
+                                            if (!fileFailed && hasAnswers) {
                                                 val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
                                                 val saved = saveResultJson(context, tree, rowNow.id, finalAnswer)
                                                 withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = if (saved) "ok" else "error", code = if (saved) "OK" else "SAVE", detail = if (saved) "حُفظ json (${answers.size} جزء)" else "فشل الحفظ", chunksDone = totalChunks) } }
-                                                if (saved) { doneCounter.incrementAndGet(); prefs.edit().putInt(keyProgress, idx + 1).apply() }
-                                            } else if (!fileFailed && answers.isEmpty()) {
+                                                if (saved) {
+                                                    doneCounter.incrementAndGet()
+                                                    prefs.edit().putInt(keyProgress, idx + 1).apply()
+                                                }
+                                            } else if (!fileFailed) {
                                                 withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "رد فارغ") } }
                                             }
                                             return@processIdx true
