@@ -176,6 +176,9 @@ fun DashboardScreen(container: AppContainer) {
     var provider by remember { mutableStateOf(cfg.getString("provider", "GEMINI") ?: "GEMINI") } // GEMINI | DUCKAI
     var duckBaseUrl by remember { mutableStateOf(cfg.getString("duck_base", "http://127.0.0.1:8080/v1") ?: "http://127.0.0.1:8080/v1") }
     var duckEndpointsText by remember { mutableStateOf(cfg.getString("duck_endpoints", duckBaseUrl) ?: duckBaseUrl) }
+    var selectedEndpointIdxs by remember { mutableStateOf(setOf<Int>()) } // empty = all
+    var showEndpoints by remember { mutableStateOf(false) }
+    var duckBatchText by remember { mutableStateOf(cfg.getString("duck_batch", "0") ?: "0") } // 0 = auto
     var duckModel by remember { mutableStateOf(cfg.getString("duck_model", "gpt-6-luna") ?: "gpt-6-luna") }
     var duckModels by remember { mutableStateOf(listOf<String>()) }
     var duckModelsLoading by remember { mutableStateOf(false) }
@@ -257,6 +260,11 @@ fun DashboardScreen(container: AppContainer) {
             .filter { it.isNotBlank() }
             .distinct()
         return list.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
+    }
+
+    fun selectedDuckEndpoints(): List<String> {
+        val all = duckEndpoints()
+        return if (selectedEndpointIdxs.isEmpty()) all else selectedEndpointIdxs.sorted().mapNotNull { all.getOrNull(it) }.ifEmpty { all }
     }
 
     val total = rows.size
@@ -375,14 +383,48 @@ fun DashboardScreen(container: AppContainer) {
                                 modifier = Modifier.fillMaxWidth().height(110.dp),
                                 maxLines = 5
                             )
-                            Text("عدد endpoints: ${duckEndpoints().size} · كل endpoint يُعامل كمفتاح/Proxy مستقل (توزيع + تبريد عند 429).", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            val epsAll = duckEndpoints()
+                            val epsLabel = when {
+                                selectedEndpointIdxs.isEmpty() -> "Endpoints: الكل (${epsAll.size})"
+                                else -> "Endpoints: ${selectedEndpointIdxs.size}/${epsAll.size}"
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedButton(onClick = { showEndpoints = !showEndpoints; showKeys = false; showModels = false }) { Text(epsLabel, maxLines = 1) }
+                                OutlinedTextField(
+                                    value = duckBatchText,
+                                    onValueChange = { duckBatchText = it.filter(Char::isDigit).take(2); cfg.edit().putString("duck_batch", duckBatchText).apply() },
+                                    label = { Text("دفعة/متزامن (0=كل المحدد)") },
+                                    modifier = Modifier.width(170.dp),
+                                    singleLine = true
+                                )
+                            }
+                            if (showEndpoints) {
+                                Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainer), shape = RoundedCornerShape(12.dp)) {
+                                    Column(Modifier.padding(10.dp)) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TextButton(onClick = { selectedEndpointIdxs = epsAll.indices.toSet() }) { Text("تحديد الكل") }
+                                            TextButton(onClick = { selectedEndpointIdxs = emptySet() }) { Text("إلغاء التحديد (الكل)") }
+                                        }
+                                        Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+                                            epsAll.forEachIndexed { i, ep ->
+                                                val checked = i in selectedEndpointIdxs
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                                    Checkbox(checked = checked, onCheckedChange = { on -> selectedEndpointIdxs = if (on) selectedEndpointIdxs + i else selectedEndpointIdxs - i })
+                                                    Text("${i + 1}. ${ep.removePrefix("http://").removePrefix("https://")}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
+                                        Text("بدون تحديد = يستخدم كل الـ endpoints.", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                                    }
+                                }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedTextField(value = duckModel, onValueChange = { duckModel = it; cfg.edit().putString("duck_model", it).apply() }, label = { Text("موديل Duck") }, modifier = Modifier.weight(1f), singleLine = true)
                                 OutlinedButton(onClick = {
                                     duckModelsLoading = true
                                     statusMsg = "جلب النماذج..."
                                     scope.launch {
-                                        val ep = duckEndpoints().firstOrNull() ?: duckBaseUrl
+                                        val ep = selectedDuckEndpoints().firstOrNull() ?: duckEndpoints().firstOrNull() ?: duckBaseUrl
                                         runCatching { com.example.data.duck.DuckAiClient.fetchModels(ep) }
                                             .onSuccess { list -> duckModels = list; showDuckModels = list.isNotEmpty(); statusMsg = "تم جلب ${list.size} نموذج من $ep" }
                                             .onFailure { e -> statusMsg = "فشل جلب النماذج: ${e.message?.take(120)}" }
@@ -529,10 +571,11 @@ fun DashboardScreen(container: AppContainer) {
                                     val exhaustedKeysByModel = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
                                     val nextAllowedByKey = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
 
-                                    val duckEps = if (provider == "DUCKAI") duckEndpoints() else emptyList()
+                                    val duckEps = if (provider == "DUCKAI") selectedDuckEndpoints() else emptyList()
                                     val duckEpIndex = AtomicInteger(0)
                                     val duckNextAllowed = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
                                     val duckCooldownMs = 15_000L
+                                    val duckBatchWanted = (duckBatchText.toIntOrNull() ?: 0).let { if (it <= 0) duckEps.size else it }
 
                                     suspend fun pickDuckEndpoint(): String {
                                         val eps = duckEps.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
@@ -866,11 +909,12 @@ fun DashboardScreen(container: AppContainer) {
                                             }
                                         }
                                     } else if (smartRolling) {
-                                        // وضع ذكي متدرج: يبدأ ملفًا ثم يضيف آخر بعد فاصل، ويحترم حد التوازي
-                                        val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(1, 60)) * 1000L
-                                        val maxConcurrent = if (provider == "DUCKAI") duckEndpoints().size.coerceIn(1, 10) else 2
+                                        // وضع ذكي متدرج/دفعة: للـ Duck يبدأ دفعة حسب عدد الـ endpoints المحدد ثم يكمّل عند توفر فتحة
+                                        val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(0, 60)) * 1000L
+                                        val maxConcurrent = if (provider == "DUCKAI") duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)).coerceAtMost(20) else 2
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
                                         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Boolean>>()
+                                        var launched = 0
                                         for (idx in indices) {
                                             if (stopFlag.get()) break
                                             // انتظر فتحة متاحة (إذا اكتمل ملف سابق ستتوفر)
@@ -888,12 +932,17 @@ fun DashboardScreen(container: AppContainer) {
                                                 }
                                             }
                                             jobs.add(job)
-                                            if (idx != indices.last()) {
+                                            launched++
+                                            val isInitialDuckBatch = (provider == "DUCKAI" && launched < maxConcurrent)
+                                            val waitMs = if (isInitialDuckBatch) 0L else staggerMs
+                                            if (idx != indices.last() && waitMs > 0L) {
                                                 var waited = 0L
-                                                while (waited < staggerMs && !stopFlag.get()) {
-                                                    delay(minOf(300L, staggerMs - waited))
+                                                while (waited < waitMs && !stopFlag.get()) {
+                                                    delay(minOf(300L, waitMs - waited))
                                                     waited += 300L
                                                 }
+                                            } else if (idx != indices.last() && isInitialDuckBatch) {
+                                                delay(150) // فاصل بسيط جدًا لتجنب سباق اللحظة نفسها
                                             }
                                         }
                                         jobs.awaitAll()
