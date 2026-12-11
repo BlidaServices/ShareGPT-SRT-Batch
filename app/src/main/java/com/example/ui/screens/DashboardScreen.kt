@@ -185,6 +185,7 @@ fun DashboardScreen(container: AppContainer) {
     var splitByKey by remember { mutableStateOf(false) }
     var selectedKeyTab by remember { mutableStateOf(0) } // 0=all, 1..n = key index
     var splitLong by remember { mutableStateOf(true) }
+    var parallelFileChunks by remember { mutableStateOf(cfg.getBoolean("parallel_file_chunks", false)) }
     var sortByDuration by remember { mutableStateOf(false) } // false=asc, true toggle handled by button
     var smartRolling by remember { mutableStateOf(cfg.getBoolean("smart_rolling", true)) }
     var staggerSecText by remember { mutableStateOf(cfg.getString("stagger_sec", "3") ?: "3") }
@@ -493,6 +494,16 @@ fun DashboardScreen(container: AppContainer) {
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             FilterChip(
+                                selected = parallelFileChunks,
+                                onClick = { parallelFileChunks = !parallelFileChunks; cfg.edit().putBoolean("parallel_file_chunks", parallelFileChunks).apply() },
+                                label = { Text(if (parallelFileChunks) "توازي أجزاء الملف الواحد: مفعل" else "توازي أجزاء الملف الواحد: معطل") }
+                            )
+                            if (parallelFileChunks) {
+                                Text("يسرّع الملف الواحد بتوازي الأجزاء (حسب المفاتيح/Endpoints)", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            FilterChip(
                                 selected = smartRolling,
                                 onClick = { smartRolling = !smartRolling; cfg.edit().putBoolean("smart_rolling", smartRolling).apply() },
                                 label = { Text(if (smartRolling) "وضع ذكي متدرج: مفعل" else "وضع ذكي متدرج: معطل") }
@@ -663,13 +674,14 @@ fun DashboardScreen(container: AppContainer) {
                                             val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
                                             val totalChunks = parts.size.coerceAtLeast(1)
                                             withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
-                                            val answers = mutableListOf<String>()
-                                            var fileFailed = false
-                                            for ((chunkIndex, chunkText) in parts.withIndex()) {
-                                                if (stopFlag.get() || fileFailed) break
+                                            val answersArr = arrayOfNulls<String>(totalChunks)
+                                            val doneChunks = java.util.concurrent.atomic.AtomicInteger(0)
+                                            val fileFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                                            val modelName = duckModel.ifBlank { "gpt-6-luna" }
+                                            suspend fun processDuckChunk(chunkIndex: Int, chunkText: String): Boolean {
+                                                if (stopFlag.get() || fileFailed.get()) return false
                                                 val partHeader = if (totalChunks > 1) "\n\n[جزء ${chunkIndex+1}/$totalChunks — أجب فقط عن محتوى هذا الجزء]" else ""
                                                 val fullPrompt = promptText + partHeader + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + chunkText
-                                                val modelName = duckModel.ifBlank { "gpt-6-luna" }
                                                 val err = runCatching {
                                                     val maxAttempts = (duckEps.ifEmpty { listOf(duckBaseUrl) }.size * 2).coerceIn(1, 20)
                                                     var lastErr: Throwable? = null
@@ -684,7 +696,7 @@ fun DashboardScreen(container: AppContainer) {
                                                         val attemptErr = runCatching {
                                                             val answer = com.example.data.duck.DuckAiClient.chatCompletion(ep, modelName, fullPrompt)
                                                             if (answer.isBlank()) error("Empty response")
-                                                            answers.add(answer)
+                                                            answersArr[chunkIndex] = answer
                                                         }.exceptionOrNull()
                                                         if (attemptErr == null) {
                                                             duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }.set(System.currentTimeMillis() + 800L)
@@ -703,17 +715,46 @@ fun DashboardScreen(container: AppContainer) {
                                                     if (!ok) throw (lastErr ?: RuntimeException("Duck request failed"))
                                                 }.exceptionOrNull()
                                                 if (err == null) {
-                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
+                                                    val dc = doneChunks.incrementAndGet()
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = dc, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓ ($dc/$totalChunks)" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
+                                                    return true
                                                 } else {
                                                     val msg = (err.message ?: "error").take(120)
-                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "ERR", detail = msg, model = modelName) } }
-                                                    fileFailed = true
-                                                    break
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "ERR", detail = "جزء ${chunkIndex+1}: $msg", model = modelName) } }
+                                                    fileFailed.set(true)
+                                                    return false
                                                 }
-                                                if (totalChunks > 1 && chunkIndex < parts.lastIndex) delay(1200)
                                             }
-                                            val hasAnswers = answers.isNotEmpty()
-                                            if (!fileFailed && hasAnswers) {
+
+                                            val useParallelChunks = parallelFileChunks && totalChunks > 1
+                                            if (useParallelChunks) {
+                                                val chunkConcurrency = duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)).coerceAtMost(totalChunks)
+                                                val semChunks = java.util.concurrent.Semaphore(chunkConcurrency)
+                                                kotlinx.coroutines.coroutineScope {
+                                                    val jobs = parts.mapIndexed { chunkIndex, chunkText ->
+                                                        async(Dispatchers.IO) {
+                                                            semChunks.acquire()
+                                                            try {
+                                                                if (stopFlag.get() || fileFailed.get()) return@async false
+                                                                processDuckChunk(chunkIndex, chunkText)
+                                                            } finally {
+                                                                semChunks.release()
+                                                            }
+                                                        }
+                                                    }
+                                                    jobs.awaitAll()
+                                                }
+                                            } else {
+                                                for ((chunkIndex, chunkText) in parts.withIndex()) {
+                                                    if (stopFlag.get() || fileFailed.get()) break
+                                                    val ok = processDuckChunk(chunkIndex, chunkText)
+                                                    if (!ok) break
+                                                    if (totalChunks > 1 && chunkIndex < parts.lastIndex) delay(1200)
+                                                }
+                                            }
+                                            val answers = answersArr.filterNotNull()
+                                            val hasAnswers = answers.isNotEmpty() && answers.size == totalChunks && !fileFailed.get()
+                                            if (hasAnswers) {
                                                 val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
                                                 saveResultJson(context, tree, rowNow.id, finalAnswer)
                                                 val d = doneCounter.incrementAndGet()
