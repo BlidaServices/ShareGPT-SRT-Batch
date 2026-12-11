@@ -175,6 +175,7 @@ fun DashboardScreen(container: AppContainer) {
 
     var provider by remember { mutableStateOf(cfg.getString("provider", "GEMINI") ?: "GEMINI") } // GEMINI | DUCKAI
     var duckBaseUrl by remember { mutableStateOf(cfg.getString("duck_base", "http://127.0.0.1:8080/v1") ?: "http://127.0.0.1:8080/v1") }
+    var duckEndpointsText by remember { mutableStateOf(cfg.getString("duck_endpoints", duckBaseUrl) ?: duckBaseUrl) }
     var duckModel by remember { mutableStateOf(cfg.getString("duck_model", "gpt-6-luna") ?: "gpt-6-luna") }
     var duckModels by remember { mutableStateOf(listOf<String>()) }
     var duckModelsLoading by remember { mutableStateOf(false) }
@@ -247,6 +248,15 @@ fun DashboardScreen(container: AppContainer) {
 
     fun updateRow(index: Int, transform: (FileRow) -> FileRow) {
         rows = rows.toMutableList().also { if (index in it.indices) it[index] = transform(it[index]) }
+    }
+
+    fun duckEndpoints(): List<String> {
+        val list = duckEndpointsText.lines()
+            .flatMap { it.split(",", ";") }
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+        return list.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
     }
 
     val total = rows.size
@@ -352,15 +362,29 @@ fun DashboardScreen(container: AppContainer) {
                             FilterChip(selected = provider == "DUCKAI", onClick = { provider = "DUCKAI"; cfg.edit().putString("provider", provider).apply() }, label = { Text("Duck.ai (محلي)") })
                         }
                         if (provider == "DUCKAI") {
-                            OutlinedTextField(value = duckBaseUrl, onValueChange = { duckBaseUrl = it; cfg.edit().putString("duck_base", it).apply() }, label = { Text("Duck Base URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                            OutlinedTextField(
+                                value = duckEndpointsText,
+                                onValueChange = {
+                                    duckEndpointsText = it
+                                    cfg.edit().putString("duck_endpoints", it).apply()
+                                    val first = it.lines().flatMap { l -> l.split(",", ";") }.map { l -> l.trim().trimEnd('/') }.firstOrNull { l -> l.isNotBlank() } ?: duckBaseUrl
+                                    duckBaseUrl = first
+                                    cfg.edit().putString("duck_base", first).apply()
+                                },
+                                label = { Text("Duck Endpoints / Proxies (سطر لكل endpoint)") },
+                                modifier = Modifier.fillMaxWidth().height(110.dp),
+                                maxLines = 5
+                            )
+                            Text("عدد endpoints: ${duckEndpoints().size} · كل endpoint يُعامل كمفتاح/Proxy مستقل (توزيع + تبريد عند 429).", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedTextField(value = duckModel, onValueChange = { duckModel = it; cfg.edit().putString("duck_model", it).apply() }, label = { Text("موديل Duck") }, modifier = Modifier.weight(1f), singleLine = true)
                                 OutlinedButton(onClick = {
                                     duckModelsLoading = true
                                     statusMsg = "جلب النماذج..."
                                     scope.launch {
-                                        runCatching { com.example.data.duck.DuckAiClient.fetchModels(duckBaseUrl) }
-                                            .onSuccess { list -> duckModels = list; showDuckModels = list.isNotEmpty(); statusMsg = "تم جلب ${list.size} نموذج" }
+                                        val ep = duckEndpoints().firstOrNull() ?: duckBaseUrl
+                                        runCatching { com.example.data.duck.DuckAiClient.fetchModels(ep) }
+                                            .onSuccess { list -> duckModels = list; showDuckModels = list.isNotEmpty(); statusMsg = "تم جلب ${list.size} نموذج من $ep" }
                                             .onFailure { e -> statusMsg = "فشل جلب النماذج: ${e.message?.take(120)}" }
                                         duckModelsLoading = false
                                     }
@@ -375,7 +399,7 @@ fun DashboardScreen(container: AppContainer) {
                                     }
                                 }
                             }
-                            Text("تقسيم ذكي لملفات SRT/VTT حسب حد Duck (~16000 حرف/طلب، مع هامش البرومبت).", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            Text("تقسيم ذكي لملفات SRT/VTT حسب حد Duck (~16000 حرف/طلب). التوازي يتم عبر تعدد الـ endpoints.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(value = rpmText, onValueChange = { rpmText = it.filter(Char::isDigit).take(3) }, label = { Text("RPM (0=بدون)") }, modifier = Modifier.width(130.dp), singleLine = true)
@@ -505,6 +529,47 @@ fun DashboardScreen(container: AppContainer) {
                                     val exhaustedKeysByModel = java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
                                     val nextAllowedByKey = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
 
+                                    val duckEps = if (provider == "DUCKAI") duckEndpoints() else emptyList()
+                                    val duckEpIndex = AtomicInteger(0)
+                                    val duckNextAllowed = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+                                    val duckCooldownMs = 15_000L
+
+                                    suspend fun pickDuckEndpoint(): String {
+                                        val eps = duckEps.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
+                                        while (!stopFlag.get()) {
+                                            val now = System.currentTimeMillis()
+                                            var chosenIdx = -1
+                                            var minWait = Long.MAX_VALUE
+                                            for (i in eps.indices) {
+                                                val idx = (Math.floorMod(duckEpIndex.get(), eps.size) + i) % eps.size
+                                                val ep = eps[idx]
+                                                val nextAt = duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }.get()
+                                                val wait = (nextAt - now).coerceAtLeast(0L)
+                                                if (wait < minWait) {
+                                                    minWait = wait
+                                                    chosenIdx = idx
+                                                    if (wait == 0L) break
+                                                }
+                                            }
+                                            val idx = if (chosenIdx >= 0) chosenIdx else 0
+                                            val ep = eps[idx]
+                                            val ref = duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }
+                                            val wait = (ref.get() - System.currentTimeMillis()).coerceAtLeast(0L)
+                                            if (wait <= 0L) {
+                                                ref.set(System.currentTimeMillis() + 1500L) // reserve
+                                                duckEpIndex.set(idx + 1)
+                                                return ep
+                                            }
+                                            delay(minOf(wait, 1000L))
+                                        }
+                                        return eps.first()
+                                    }
+
+                                    fun markDuckEndpointCooldown(ep: String, ms: Long = duckCooldownMs) {
+                                        val ref = duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }
+                                        ref.set(System.currentTimeMillis() + ms)
+                                    }
+
                                     fun nextAvailableKey(modelName: String): Int? {
                                         val ex = exhaustedKeysByModel.getOrPut(modelName) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
                                         val n = keys.size
@@ -546,14 +611,37 @@ fun DashboardScreen(container: AppContainer) {
                                                 val partHeader = if (totalChunks > 1) "\n\n[جزء ${chunkIndex+1}/$totalChunks — أجب فقط عن محتوى هذا الجزء]" else ""
                                                 val fullPrompt = promptText + partHeader + "\n\nاسم الملف: ${rowNow.name}\nvideo_id:${rowNow.id}\n\nمحتوى الملف:\n" + chunkText
                                                 val modelName = duckModel.ifBlank { "gpt-6-luna" }
-                                                withContext(Dispatchers.Main) {
-                                                    statusMsg = "شغال ${doneCounter.get()}/${rows.size} · Duck.ai · $modelName"
-                                                    updateRow(idx) { it.copy(status = "running", code = "...", detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks · Duck" else "Duck · $modelName", model = modelName) }
-                                                }
                                                 val err = runCatching {
-                                                    val answer = com.example.data.duck.DuckAiClient.chatCompletion(duckBaseUrl, modelName, fullPrompt)
-                                                    if (answer.isBlank()) error("Empty response")
-                                                    answers.add(answer)
+                                                    val maxAttempts = (duckEps.ifEmpty { listOf(duckBaseUrl) }.size * 2).coerceIn(1, 20)
+                                                    var lastErr: Throwable? = null
+                                                    var ok = false
+                                                    for (attempt in 1..maxAttempts) {
+                                                        if (stopFlag.get()) break
+                                                        val ep = pickDuckEndpoint()
+                                                        withContext(Dispatchers.Main) {
+                                                            statusMsg = "شغال ${doneCounter.get()}/${rows.size} · Duck.ai · $modelName · EP ${duckEps.indexOf(ep).let { if (it>=0) it+1 else 1 }}/${duckEps.ifEmpty { listOf(duckBaseUrl) }.size}"
+                                                            updateRow(idx) { it.copy(status = "running", code = "...", detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks · ${ep.substringAfter("://")}" else "Duck · ${ep.substringAfter("://")}", model = modelName) }
+                                                        }
+                                                        val attemptErr = runCatching {
+                                                            val answer = com.example.data.duck.DuckAiClient.chatCompletion(ep, modelName, fullPrompt)
+                                                            if (answer.isBlank()) error("Empty response")
+                                                            answers.add(answer)
+                                                        }.exceptionOrNull()
+                                                        if (attemptErr == null) {
+                                                            duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }.set(System.currentTimeMillis() + 800L)
+                                                            ok = true
+                                                            break
+                                                        }
+                                                        lastErr = attemptErr
+                                                        val msg = (attemptErr.message ?: "").lowercase()
+                                                        val cool = when {
+                                                            "429" in msg || "418" in msg || "rate" in msg -> 30_000L
+                                                            "timeout" in msg || "timed out" in msg || "5" == msg.take(1) -> 10_000L
+                                                            else -> 2_000L
+                                                        }
+                                                        markDuckEndpointCooldown(ep, cool)
+                                                    }
+                                                    if (!ok) throw (lastErr ?: RuntimeException("Duck request failed"))
                                                 }.exceptionOrNull()
                                                 if (err == null) {
                                                     withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = chunkIndex + 1, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
@@ -780,7 +868,7 @@ fun DashboardScreen(container: AppContainer) {
                                     } else if (smartRolling) {
                                         // وضع ذكي متدرج: يبدأ ملفًا ثم يضيف آخر بعد فاصل، ويحترم حد التوازي
                                         val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(1, 60)) * 1000L
-                                        val maxConcurrent = if (provider == "DUCKAI") 2 else 2
+                                        val maxConcurrent = if (provider == "DUCKAI") duckEndpoints().size.coerceIn(1, 10) else 2
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
                                         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Boolean>>()
                                         for (idx in indices) {
