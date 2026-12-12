@@ -48,7 +48,8 @@ data class FileRow(
     val model: String = "",
     val durationSec: Int = 0,
     val chunksTotal: Int = 1,
-    val chunksDone: Int = 0
+    val chunksDone: Int = 0,
+    val chunksActive: Int = 0
 )
 
 private data class ErrInfo(val code: String, val kind: String, val short: String)
@@ -673,7 +674,7 @@ fun DashboardScreen(container: AppContainer) {
                                             val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
                                             val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
                                             val totalChunks = parts.size.coerceAtLeast(1)
-                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = if (parallelFileChunks && totalChunks>1) minOf(duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)), totalChunks) else 1, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
                                             val answersArr = arrayOfNulls<String>(totalChunks)
                                             val doneChunks = java.util.concurrent.atomic.AtomicInteger(0)
                                             val fileFailed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -716,7 +717,8 @@ fun DashboardScreen(container: AppContainer) {
                                                 }.exceptionOrNull()
                                                 if (err == null) {
                                                     val dc = doneChunks.incrementAndGet()
-                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = dc, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓ ($dc/$totalChunks)" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
+                                                    val activeNow = if (parallelFileChunks && totalChunks>1) (totalChunks - dc).coerceAtMost(duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1))).coerceAtLeast(0) else (if (dc < totalChunks) 1 else 0)
+                                                    withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = dc, chunksActive = activeNow, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓ ($dc/$totalChunks)" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
                                                     return true
                                                 } else {
                                                     val msg = (err.message ?: "error").take(120)
@@ -760,7 +762,7 @@ fun DashboardScreen(container: AppContainer) {
                                                 val d = doneCounter.incrementAndGet()
                                                 prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), idx + 1)).apply()
                                                 withContext(Dispatchers.Main) {
-                                                    updateRow(idx) { it.copy(status = "ok", code = "200", detail = if (totalChunks > 1) "تم ($totalChunks أجزاء)" else "تم", chunksDone = totalChunks, chunksTotal = totalChunks) }
+                                                    updateRow(idx) { it.copy(status = "ok", code = "200", detail = if (totalChunks > 1) "تم ($totalChunks أجزاء)" else "تم", chunksDone = totalChunks, chunksTotal = totalChunks, chunksActive = 0) }
                                                     statusMsg = "تم $d/${rows.size}"
                                                 }
                                             } else if (!stopFlag.get()) {
@@ -1085,11 +1087,12 @@ fun DashboardScreen(container: AppContainer) {
                         if (row.chunksTotal > 1) {
                             Spacer(Modifier.height(8.dp))
                             Row(Modifier.fillMaxWidth().height(8.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                val activeCount = if (row.status == "running") maxOf(1, row.chunksActive) else 0
                                 for (i in 0 until row.chunksTotal) {
                                     val segColor = when {
                                         row.status == "ok" || i < row.chunksDone -> Color(0xFF22C55E)
-                                        row.status == "running" && i == row.chunksDone -> Color(0xFFF59E0B)
                                         row.status == "error" && i == row.chunksDone -> Color(0xFFEF4444)
+                                        row.status == "running" && i < row.chunksDone + activeCount -> Color(0xFFF59E0B)
                                         else -> cs.outline.copy(alpha = 0.25f)
                                     }
                                     Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(segColor))
