@@ -1007,40 +1007,19 @@ fun DashboardScreen(container: AppContainer) {
 
                                     val indices = rows.indices.drop(startIndex).toList()
                                     if (provider == "DUCKAI" && duckChunkMode == "global_chunks") {
-                                        // وضع عام: طابور أجزاء عالمي عبر كل الملفات، التوازي = عدد البروكسيات/Endpoints
+                                        // وضع عام: طابور أجزاء عالمي عبر كل الملفات، يبدأ بأول ملف فورًا
                                         data class GTask(val fileIdx: Int, val row: FileRow, val chunkIndex: Int, val totalChunks: Int, val chunkText: String)
                                         data class GFileState(val answers: Array<String?>, val done: java.util.concurrent.atomic.AtomicInteger, val failed: java.util.concurrent.atomic.AtomicBoolean, val total: Int, val durationSec: Int)
                                         val states = java.util.concurrent.ConcurrentHashMap<Int, GFileState>()
-                                        val tasks = mutableListOf<GTask>()
-                                        for ((prep_i, idx) in indices.withIndex()) {
-                                            if (stopFlag.get()) break
-                                            val rowNow = rows.getOrNull(idx) ?: continue
-                                            if (rowNow.status == "ok") continue
-                                            withContext(Dispatchers.Main) { statusMsg = "تحضير الملفات... ${prep_i + 1}/${indices.size}" }
-                                            val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.use { it.readText() }.orEmpty() }.getOrDefault("")
-                                            if (content.isBlank()) {
-                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
-                                                continue
-                                            }
-                                            val cues = runCatching { parseSrtVtt(content) }.getOrDefault(emptyList())
-                                            val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else (rowNow.durationSec)
-                                            val baseText = if (cues.isNotEmpty()) cues.joinToString("\n") { c -> "[${fmtSec(c.startSec)}-${fmtSec(c.endSec)}] ${c.text}" } else content
-                                            val promptOverhead = promptText.length + 300
-                                            val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
-                                            val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
-                                            val totalChunks = parts.size.coerceAtLeast(1)
-                                            states[idx] = GFileState(arrayOfNulls(totalChunks), java.util.concurrent.atomic.AtomicInteger(0), java.util.concurrent.atomic.AtomicBoolean(false), totalChunks, durationSec)
-                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = 0, status = "pending", detail = "جاهز ($totalChunks جزء)") } }
-                                            for ((ci, ct) in parts.withIndex()) tasks.add(GTask(idx, rowNow, ci, totalChunks, ct))
-                                        }
                                         val maxConcurrent = duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50)
-                                        withContext(Dispatchers.Main) { statusMsg = if (tasks.isEmpty()) "لا توجد ملفات/أجزاء للمعالجة" else "بدء وضع الأجزاء العالمي: ${tasks.size} جزء · توازي $maxConcurrent" }
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
                                         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
-                                        for (task in tasks) {
-                                            if (stopFlag.get()) break
+                                        var preparedFiles = 0
+                                        withContext(Dispatchers.Main) { statusMsg = "بدء وضع الأجزاء: تجهيز أول ملف..." }
+
+                                        suspend fun enqueueTask(task: GTask) {
                                             while (!stopFlag.get()) { if (sem.tryAcquire()) break; delay(200) }
-                                            if (stopFlag.get()) { break }
+                                            if (stopFlag.get()) { sem.release(); return }
                                             val job = async(Dispatchers.IO) {
                                                 try {
                                                     val st = states[task.fileIdx] ?: return@async
@@ -1062,7 +1041,7 @@ fun DashboardScreen(container: AppContainer) {
                                                         if (stopFlag.get() || st.failed.get()) break
                                                         val ep = pickDuckEndpoint()
                                                         withContext(Dispatchers.Main) {
-                                                            statusMsg = "Duck عالمي · ${doneCounter.get()}/${rows.size} ملف · جزء ${task.chunkIndex+1}/${task.totalChunks}"
+                                                            statusMsg = "Duck أجزاء · ${doneCounter.get()}/${rows.size} ملف · جزء ${task.chunkIndex+1}/${task.totalChunks}"
                                                             updateRow(task.fileIdx) { if (it.status=="ok"||it.status=="error") it else it.copy(status = "running", code = "...", detail = "جزء ${task.chunkIndex+1}/${task.totalChunks} · ${ep.substringAfter("://")}", model = duckModel.ifBlank { "gpt-6-luna" }) }
                                                         }
                                                         val attemptErr = runCatching {
@@ -1110,6 +1089,36 @@ fun DashboardScreen(container: AppContainer) {
                                                 }
                                             }
                                             jobs.add(job)
+                                        }
+
+                                        for (idx in indices) {
+                                            if (stopFlag.get()) break
+                                            val rowNow = rows.getOrNull(idx) ?: continue
+                                            if (rowNow.status == "ok") continue
+                                            preparedFiles++
+                                            withContext(Dispatchers.Main) { statusMsg = "تحضير ملف $preparedFiles/${indices.size}: ${rowNow.name.take(40)}" }
+                                            val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.use { it.readText() }.orEmpty() }.getOrDefault("")
+                                            if (content.isBlank()) {
+                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
+                                                continue
+                                            }
+                                            val cues = runCatching { parseSrtVtt(content) }.getOrDefault(emptyList())
+                                            val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else (rowNow.durationSec)
+                                            val baseText = if (cues.isNotEmpty()) cues.joinToString("\n") { c -> "[${fmtSec(c.startSec)}-${fmtSec(c.endSec)}] ${c.text}" } else content
+                                            val promptOverhead = promptText.length + 300
+                                            val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
+                                            val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
+                                            val totalChunks = parts.size.coerceAtLeast(1)
+                                            states[idx] = GFileState(arrayOfNulls(totalChunks), java.util.concurrent.atomic.AtomicInteger(0), java.util.concurrent.atomic.AtomicBoolean(false), totalChunks, durationSec)
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = 0, status = "pending", detail = "جاهز ($totalChunks جزء) — بدء...") } }
+                                            // أطلق أجزاء هذا الملف فورًا (والباقي يتكمل حسب توفر البروكسيات)
+                                            for ((ci, ct) in parts.withIndex()) {
+                                                if (stopFlag.get()) break
+                                                enqueueTask(GTask(idx, rowNow, ci, totalChunks, ct))
+                                            }
+                                        }
+                                        if (jobs.isEmpty()) {
+                                            withContext(Dispatchers.Main) { statusMsg = "لا توجد ملفات/أجزاء للمعالجة" }
                                         }
                                         jobs.awaitAll()
                                     } else if (parallelMode) {
