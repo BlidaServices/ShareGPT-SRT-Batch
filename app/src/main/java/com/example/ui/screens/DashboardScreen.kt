@@ -665,6 +665,7 @@ fun DashboardScreen(container: AppContainer) {
                                 val keyProgress = "progress_dashboard_${tree}"
                                 val startIndex = rows.indexOfFirst { it.status != "ok" }.let { if (it >= 0) it else rows.size }
                                 scope.launch(Dispatchers.IO) {
+                                    try {
                                     val rateMutex = Mutex()
                                     var nextAllowedAt = 0L
                                     val doneCounter = AtomicInteger(rows.count { it.status == "ok" })
@@ -1011,10 +1012,11 @@ fun DashboardScreen(container: AppContainer) {
                                         data class GFileState(val answers: Array<String?>, val done: java.util.concurrent.atomic.AtomicInteger, val failed: java.util.concurrent.atomic.AtomicBoolean, val total: Int, val durationSec: Int)
                                         val states = java.util.concurrent.ConcurrentHashMap<Int, GFileState>()
                                         val tasks = mutableListOf<GTask>()
-                                        for (idx in indices) {
+                                        for ((prep_i, idx) in indices.withIndex()) {
                                             if (stopFlag.get()) break
                                             val rowNow = rows.getOrNull(idx) ?: continue
                                             if (rowNow.status == "ok") continue
+                                            withContext(Dispatchers.Main) { statusMsg = "تحضير الملفات... ${prep_i + 1}/${indices.size}" }
                                             val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.use { it.readText() }.orEmpty() }.getOrDefault("")
                                             if (content.isBlank()) {
                                                 withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
@@ -1198,6 +1200,12 @@ fun DashboardScreen(container: AppContainer) {
                                         running = false
                                         val doneNow = rows.count { it.status == "ok" }
                                         statusMsg = if (stopFlag.get()) "تم الإيقاف ($doneNow/${rows.size} ناجح)" else "اكتمل ($doneNow/${rows.size} ناجح)"
+                                    }
+                                    } catch (e: Throwable) {
+                                        withContext(Dispatchers.Main) {
+                                            running = false
+                                            statusMsg = "خطأ: ${(e.message ?: e.toString()).take(160)}"
+                                        }
                                     }
                                 }
                             }, enabled = !running, modifier = Modifier.weight(1f)) {
