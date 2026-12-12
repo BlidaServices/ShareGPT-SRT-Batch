@@ -187,6 +187,7 @@ fun DashboardScreen(container: AppContainer) {
     var selectedKeyTab by remember { mutableStateOf(0) } // 0=all, 1..n = key index
     var splitLong by remember { mutableStateOf(true) }
     var parallelFileChunks by remember { mutableStateOf(cfg.getBoolean("parallel_file_chunks", false)) }
+    var duckChunkMode by remember { mutableStateOf(cfg.getString("duck_chunk_mode", if (parallelFileChunks) "global_chunks" else "file_chunks") ?: "file_chunks") } // file_chunks | global_chunks
     var sortByDuration by remember { mutableStateOf(false) } // false=asc, true toggle handled by button
     var smartRolling by remember { mutableStateOf(cfg.getBoolean("smart_rolling", true)) }
     var staggerSecText by remember { mutableStateOf(cfg.getString("stagger_sec", "3") ?: "3") }
@@ -543,14 +544,31 @@ fun DashboardScreen(container: AppContainer) {
                                 label = { Text(if (splitLong) "تقسيم تلقائي: مفعل" else "تقسيم تلقائي: معطل") }
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            FilterChip(
-                                selected = parallelFileChunks,
-                                onClick = { parallelFileChunks = !parallelFileChunks; cfg.edit().putBoolean("parallel_file_chunks", parallelFileChunks).apply() },
-                                label = { Text(if (parallelFileChunks) "توازي أجزاء الملف الواحد: مفعل" else "توازي أجزاء الملف الواحد: معطل") }
-                            )
-                            if (parallelFileChunks) {
-                                Text("يسرّع الملف الواحد بتوازي الأجزاء (حسب المفاتيح/Endpoints)", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        if (provider == "DUCKAI") {
+                            Text("توزيع عمل Duck:", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FilterChip(
+                                    selected = duckChunkMode == "file_chunks",
+                                    onClick = { duckChunkMode = "file_chunks"; parallelFileChunks = false; cfg.edit().putString("duck_chunk_mode", "file_chunks").putBoolean("parallel_file_chunks", false).apply() },
+                                    label = { Text("ملفات متعددة (حسب البروكسيات)") }
+                                )
+                                FilterChip(
+                                    selected = duckChunkMode == "global_chunks",
+                                    onClick = { duckChunkMode = "global_chunks"; parallelFileChunks = true; cfg.edit().putString("duck_chunk_mode", "global_chunks").putBoolean("parallel_file_chunks", true).apply() },
+                                    label = { Text("أجزاء الملفات دفعة واحدة") }
+                                )
+                            }
+                            Text(if (duckChunkMode == "global_chunks") "يقسّم البروكسيات على أجزاء الملف/الملفات معًا (مثال: 20 جزء = 20 طلب متوازي)." else "يوزّع البروكسيات على ملفات مختلفة بالتوازي.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FilterChip(
+                                    selected = parallelFileChunks,
+                                    onClick = { parallelFileChunks = !parallelFileChunks; cfg.edit().putBoolean("parallel_file_chunks", parallelFileChunks).apply() },
+                                    label = { Text(if (parallelFileChunks) "توازي أجزاء الملف الواحد: مفعل" else "توازي أجزاء الملف الواحد: معطل") }
+                                )
+                                if (parallelFileChunks) {
+                                    Text("يسرّع الملف الواحد بتوازي الأجزاء (حسب المفاتيح/Endpoints)", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                                }
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -980,7 +998,109 @@ fun DashboardScreen(container: AppContainer) {
                                     }
 
                                     val indices = rows.indices.drop(startIndex).toList()
-                                    if (parallelMode) {
+                                    if (provider == "DUCKAI" && duckChunkMode == "global_chunks") {
+                                        // وضع عام: طابور أجزاء عالمي عبر كل الملفات، التوازي = عدد البروكسيات/Endpoints
+                                        data class GTask(val fileIdx: Int, val row: FileRow, val chunkIndex: Int, val totalChunks: Int, val chunkText: String)
+                                        data class GFileState(val answers: Array<String?>, val done: java.util.concurrent.atomic.AtomicInteger, val failed: java.util.concurrent.atomic.AtomicBoolean, val total: Int, val durationSec: Int)
+                                        val states = java.util.concurrent.ConcurrentHashMap<Int, GFileState>()
+                                        val tasks = mutableListOf<GTask>()
+                                        for (idx in indices) {
+                                            if (stopFlag.get()) break
+                                            val rowNow = rows.getOrNull(idx) ?: continue
+                                            if (rowNow.status == "ok") continue
+                                            val content = runCatching { context.contentResolver.openInputStream(rowNow.uri)?.bufferedReader()?.use { it.readText() }.orEmpty() }.getOrDefault("")
+                                            if (content.isBlank()) {
+                                                withContext(Dispatchers.Main) { updateRow(idx) { it.copy(status = "error", code = "EMPTY", detail = "ملف فارغ") } }
+                                                continue
+                                            }
+                                            val cues = runCatching { parseSrtVtt(content) }.getOrDefault(emptyList())
+                                            val durationSec = if (cues.isNotEmpty()) cues.maxOf { it.endSec } else (rowNow.durationSec)
+                                            val baseText = if (cues.isNotEmpty()) cues.joinToString("\n") { c -> "[${fmtSec(c.startSec)}-${fmtSec(c.endSec)}] ${c.text}" } else content
+                                            val promptOverhead = promptText.length + 300
+                                            val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
+                                            val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
+                                            val totalChunks = parts.size.coerceAtLeast(1)
+                                            states[idx] = GFileState(arrayOfNulls(totalChunks), java.util.concurrent.atomic.AtomicInteger(0), java.util.concurrent.atomic.AtomicBoolean(false), totalChunks, durationSec)
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = 0, status = "pending", detail = "جاهز ($totalChunks جزء)") } }
+                                            for ((ci, ct) in parts.withIndex()) tasks.add(GTask(idx, rowNow, ci, totalChunks, ct))
+                                        }
+                                        val maxConcurrent = duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50)
+                                        val sem = java.util.concurrent.Semaphore(maxConcurrent)
+                                        val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+                                        for (task in tasks) {
+                                            if (stopFlag.get()) break
+                                            while (!stopFlag.get()) { if (sem.tryAcquire()) break; delay(200) }
+                                            if (stopFlag.get()) { break }
+                                            val job = async(Dispatchers.IO) {
+                                                try {
+                                                    val st = states[task.fileIdx] ?: return@async
+                                                    if (stopFlag.get() || st.failed.get()) return@async
+                                                    withContext(Dispatchers.Main) {
+                                                        updateRow(task.fileIdx) {
+                                                            val active = (st.total - st.done.get()).coerceAtMost(maxConcurrent).coerceAtLeast(1)
+                                                            it.copy(status = "running", chunksActive = active, detail = "جزء ${task.chunkIndex+1}/${task.totalChunks}...", code = "...", model = duckModel.ifBlank { "gpt-6-luna" })
+                                                        }
+                                                    }
+                                                    val partHeader = if (task.totalChunks > 1) "\n\n[جزء ${task.chunkIndex+1}/${task.totalChunks} — أجب فقط عن محتوى هذا الجزء]" else ""
+                                                    val fullPrompt = promptText + partHeader + "\n\nاسم الملف: ${task.row.name}\nvideo_id:${task.row.id}\n\nمحتوى الملف:\n" + task.chunkText
+                                                    var ok = false
+                                                    var lastErr: Throwable? = null
+                                                    val maxAttempts = (duckEps.ifEmpty { listOf(duckBaseUrl) }.size * 2).coerceIn(1, 20)
+                                                    for (attempt in 1..maxAttempts) {
+                                                        if (stopFlag.get() || st.failed.get()) break
+                                                        val ep = pickDuckEndpoint()
+                                                        withContext(Dispatchers.Main) {
+                                                            statusMsg = "Duck عالمي · ${doneCounter.get()}/${rows.size} ملف · جزء ${task.chunkIndex+1}/${task.totalChunks}"
+                                                            updateRow(task.fileIdx) { it.copy(status = "running", code = "...", detail = "جزء ${task.chunkIndex+1}/${task.totalChunks} · ${ep.substringAfter("://")}", model = duckModel.ifBlank { "gpt-6-luna" }) }
+                                                        }
+                                                        val attemptErr = runCatching {
+                                                            val answer = com.example.data.duck.DuckAiClient.chatCompletion(ep, duckModel.ifBlank { "gpt-6-luna" }, fullPrompt)
+                                                            if (answer.isBlank()) error("Empty response")
+                                                            st.answers[task.chunkIndex] = answer
+                                                        }.exceptionOrNull()
+                                                        if (attemptErr == null) {
+                                                            duckNextAllowed.getOrPut(ep) { java.util.concurrent.atomic.AtomicLong(0L) }.set(System.currentTimeMillis() + 800L)
+                                                            ok = true
+                                                            break
+                                                        }
+                                                        lastErr = attemptErr
+                                                        val msg = (attemptErr.message ?: "").lowercase()
+                                                        val cool = when {
+                                                            "429" in msg || "418" in msg || "rate" in msg -> 30_000L
+                                                            "timeout" in msg || "timed out" in msg || "5" == msg.take(1) -> 10_000L
+                                                            else -> 2_000L
+                                                        }
+                                                        markDuckEndpointCooldown(ep, cool)
+                                                    }
+                                                    if (!ok) {
+                                                        st.failed.set(true)
+                                                        val msg = (lastErr?.message ?: "error").take(120)
+                                                        withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(status = "error", code = "ERR", detail = "جزء ${task.chunkIndex+1}: $msg") } }
+                                                        return@async
+                                                    }
+                                                    val dc = st.done.incrementAndGet()
+                                                    withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(chunksDone = dc, chunksActive = (st.total - dc).coerceAtLeast(0), status = "running", detail = "تم جزء ${task.chunkIndex+1}/${task.totalChunks} ($dc/${st.total})") } }
+                                                    if (dc == st.total && !st.failed.get()) {
+                                                        val answers = st.answers.filterNotNull()
+                                                        if (answers.size == st.total) {
+                                                            val finalAnswer = if (answers.size == 1) answers.first() else mergeGeminiJsonAnswers(answers)
+                                                            saveResultJson(context, tree, task.row.id, finalAnswer)
+                                                            val d = doneCounter.incrementAndGet()
+                                                            prefs.edit().putInt(keyProgress, maxOf(prefs.getInt(keyProgress, 0), task.fileIdx + 1)).apply()
+                                                            withContext(Dispatchers.Main) {
+                                                                updateRow(task.fileIdx) { it.copy(status = "ok", code = "200", detail = if (st.total > 1) "تم (${st.total} أجزاء)" else "تم", chunksDone = st.total, chunksTotal = st.total, chunksActive = 0) }
+                                                                statusMsg = "تم $d/${rows.size}"
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    sem.release()
+                                                }
+                                            }
+                                            jobs.add(job)
+                                        }
+                                        jobs.awaitAll()
+                                    } else if (parallelMode) {
                                         // توازي متزامن: كل مفتاح يأخذ ملفًا واحدًا في نفس الدفعة، ولا ننتقل للدفعة التالية حتى تنتهي الدفعة الحالية
                                         val initialKeyCount = keys.size.coerceAtLeast(1)
                                         var activeKeyIdxs = (0 until initialKeyCount).toList()
@@ -1018,7 +1138,7 @@ fun DashboardScreen(container: AppContainer) {
                                                 withContext(Dispatchers.Main) { statusMsg = "متابعة بالمفاتيح الناجحة فقط (${activeKeyIdxs.size})" }
                                             }
                                         }
-                                    } else if (smartRolling) {
+                                    } else if (smartRolling || (provider == "DUCKAI" && duckChunkMode == "file_chunks")) {
                                         // وضع ذكي متدرج/دفعة: للـ Duck يبدأ دفعة حسب عدد الـ endpoints المحدد ثم يكمّل عند توفر فتحة
                                         val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(0, 60)) * 1000L
                                         val maxConcurrent = if (provider == "DUCKAI") duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50) else 2
