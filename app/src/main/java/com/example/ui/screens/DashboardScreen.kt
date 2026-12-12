@@ -1009,7 +1009,7 @@ fun DashboardScreen(container: AppContainer) {
                                     if (provider == "DUCKAI" && duckChunkMode == "global_chunks") {
                                         // وضع عام: طابور أجزاء عالمي عبر كل الملفات، يبدأ بأول ملف فورًا
                                         data class GTask(val fileIdx: Int, val row: FileRow, val chunkIndex: Int, val totalChunks: Int, val chunkText: String)
-                                        data class GFileState(val answers: Array<String?>, val done: java.util.concurrent.atomic.AtomicInteger, val failed: java.util.concurrent.atomic.AtomicBoolean, val total: Int, val durationSec: Int)
+                                        data class GFileState(val answers: Array<String?>, val done: java.util.concurrent.atomic.AtomicInteger, val failed: java.util.concurrent.atomic.AtomicBoolean, val total: Int, val durationSec: Int, val inFlight: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(0))
                                         val states = java.util.concurrent.ConcurrentHashMap<Int, GFileState>()
                                         val maxConcurrent = duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50)
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
@@ -1024,11 +1024,12 @@ fun DashboardScreen(container: AppContainer) {
                                                 try {
                                                     val st = states[task.fileIdx] ?: return@async
                                                     if (stopFlag.get() || st.failed.get()) return@async
+                                                    val inf = st.inFlight.incrementAndGet()
                                                     withContext(Dispatchers.Main) {
                                                         updateRow(task.fileIdx) {
                                                             if (it.status == "ok" || it.status == "error") it else {
-                                                                val active = (st.total - st.done.get()).coerceAtMost(maxConcurrent).coerceAtLeast(1)
-                                                                it.copy(status = "running", chunksActive = active, detail = "جزء ${task.chunkIndex+1}/${task.totalChunks}...", code = "...", model = duckModel.ifBlank { "gpt-6-luna" })
+                                                                val active = (inf + (if (it.chunksActive > inf) 0 else 0)).coerceAtLeast(1)
+                                                                it.copy(status = "running", chunksActive = active, detail = "يعالج ${inf} جزء/أجزاء · تم ${st.done.get()}/${task.totalChunks}", code = "...", model = duckModel.ifBlank { "gpt-6-luna" })
                                                             }
                                                         }
                                                     }
@@ -1041,8 +1042,8 @@ fun DashboardScreen(container: AppContainer) {
                                                         if (stopFlag.get() || st.failed.get()) break
                                                         val ep = pickDuckEndpoint()
                                                         withContext(Dispatchers.Main) {
-                                                            statusMsg = "Duck أجزاء · ${doneCounter.get()}/${rows.size} ملف · جزء ${task.chunkIndex+1}/${task.totalChunks}"
-                                                            updateRow(task.fileIdx) { if (it.status=="ok"||it.status=="error") it else it.copy(status = "running", code = "...", detail = "جزء ${task.chunkIndex+1}/${task.totalChunks} · ${ep.substringAfter("://")}", model = duckModel.ifBlank { "gpt-6-luna" }) }
+                                                            statusMsg = "Duck أجزاء · ${doneCounter.get()}/${rows.size} ملف · يعالج ${st.inFlight.get()} · ${task.row.name.take(24)}"
+                                                            updateRow(task.fileIdx) { if (it.status=="ok"||it.status=="error") it else it.copy(status = "running", code = "...", detail = "يعالج ${st.inFlight.get()} جزء/أجزاء · تم ${st.done.get()}/${task.totalChunks}", model = duckModel.ifBlank { "gpt-6-luna" }) }
                                                         }
                                                         val attemptErr = runCatching {
                                                             val answer = com.example.data.duck.DuckAiClient.chatCompletion(ep, duckModel.ifBlank { "gpt-6-luna" }, fullPrompt)
@@ -1065,12 +1066,14 @@ fun DashboardScreen(container: AppContainer) {
                                                     }
                                                     if (!ok) {
                                                         st.failed.set(true)
+                                                        val infNow = st.inFlight.decrementAndGet().coerceAtLeast(0)
                                                         val msg = (lastErr?.message ?: "error").take(120)
-                                                        withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(status = "error", code = "ERR", detail = "جزء ${task.chunkIndex+1}: $msg", chunksActive = 0) } }
+                                                        withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(status = "error", code = "ERR", detail = "جزء ${task.chunkIndex+1}: $msg", chunksActive = infNow) } }
                                                         return@async
                                                     }
                                                     val dc = st.done.incrementAndGet()
-                                                    withContext(Dispatchers.Main) { updateRow(task.fileIdx) { if (it.status=="error") it else it.copy(chunksDone = dc, chunksActive = (st.total - dc).coerceAtLeast(0), status = "running", detail = "تم جزء ${task.chunkIndex+1}/${task.totalChunks} ($dc/${st.total})") } }
+                                                    val infNow = st.inFlight.decrementAndGet().coerceAtLeast(0)
+                                                    withContext(Dispatchers.Main) { updateRow(task.fileIdx) { if (it.status=="error") it else it.copy(chunksDone = dc, chunksActive = if (dc >= st.total) 0 else infNow, status = "running", detail = "تم $dc/${st.total}" + if (infNow>0) " · جارٍ $infNow" else "") } }
                                                     if (dc == st.total && !st.failed.get()) {
                                                         val answers = st.answers.filterNotNull()
                                                         if (answers.size == st.total) {
