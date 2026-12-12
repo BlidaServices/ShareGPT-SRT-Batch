@@ -197,6 +197,9 @@ fun DashboardScreen(container: AppContainer) {
     var selectedEndpointIdxs by remember { mutableStateOf(setOf<Int>()) } // empty = all
     var showEndpoints by remember { mutableStateOf(false) }
     var duckBatchText by remember { mutableStateOf(cfg.getString("duck_batch", "0") ?: "0") } // 0 = auto
+    var duckParallelText by remember { mutableStateOf(cfg.getString("duck_parallel", "0") ?: "0") } // 0 = auto
+    var duckCheckMsg by remember { mutableStateOf("") }
+    var duckCheckRunning by remember { mutableStateOf(false) }
     var duckModel by remember { mutableStateOf(cfg.getString("duck_model", "gpt-6-luna") ?: "gpt-6-luna") }
     var duckModels by remember { mutableStateOf(listOf<String>()) }
     var duckModelsLoading by remember { mutableStateOf(false) }
@@ -276,7 +279,6 @@ fun DashboardScreen(container: AppContainer) {
             .flatMap { it.split(",", ";") }
             .map { it.trim().trimEnd('/') }
             .filter { it.isNotBlank() }
-            .distinct()
         return list.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
     }
 
@@ -415,6 +417,54 @@ fun DashboardScreen(container: AppContainer) {
                                     modifier = Modifier.width(170.dp),
                                     singleLine = true
                                 )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = duckParallelText,
+                                    onValueChange = { duckParallelText = it.filter(Char::isDigit).take(2); cfg.edit().putString("duck_parallel", duckParallelText).apply() },
+                                    label = { Text("توازي للرابط الواحد (0=تلقائي)") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true
+                                )
+                                OutlinedButton(onClick = {
+                                    duckCheckRunning = true
+                                    duckCheckMsg = "جارٍ التحقق..."
+                                    scope.launch {
+                                        val ep = selectedDuckEndpoints().firstOrNull() ?: duckEndpoints().firstOrNull() ?: duckBaseUrl
+                                        val result = runCatching {
+                                            val models = com.example.data.duck.DuckAiClient.fetchModels(ep)
+                                            var backendCount: Int? = null
+                                            runCatching {
+                                                val conn = java.net.URL(ep.trimEnd('/') + "/__status").openConnection() as java.net.HttpURLConnection
+                                                conn.connectTimeout = 8000; conn.readTimeout = 8000
+                                                val txt = conn.inputStream.bufferedReader().readText()
+                                                conn.disconnect()
+                                                val m = Regex("\"backends\"\\s*:\\s*(\\d+)").find(txt)
+                                                backendCount = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                            }
+                                            Triple(true, models.size, backendCount)
+                                        }
+                                        duckCheckMsg = result.fold(
+                                            onSuccess = { (_, mCount, bCount) ->
+                                                val b = if (bCount != null) " | backends=$bCount" else " | backends=غير معروف"
+                                                val suggested = bCount ?: epsAll.size.coerceAtLeast(1)
+                                                "OK: models=$mCount$b. يمكنك ضبط التوازي = $suggested"
+                                            },
+                                            onFailure = { e -> "فشل: ${e.message?.take(120)}" }
+                                        )
+                                        if (result.isSuccess) {
+                                            val bCount = result.getOrNull()?.third
+                                            if (bCount != null && bCount > 0 && duckParallelText == "0") {
+                                                duckParallelText = bCount.toString()
+                                                cfg.edit().putString("duck_parallel", duckParallelText).apply()
+                                            }
+                                        }
+                                        duckCheckRunning = false
+                                    }
+                                }, enabled = !duckCheckRunning) { Text(if (duckCheckRunning) "..." else "تحقق الرابط") }
+                            }
+                            if (duckCheckMsg.isNotBlank()) {
+                                Text(duckCheckMsg, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                             }
                             if (showEndpoints) {
                                 Card(colors = CardDefaults.cardColors(containerColor = cs.surfaceContainer), shape = RoundedCornerShape(12.dp)) {
@@ -603,7 +653,8 @@ fun DashboardScreen(container: AppContainer) {
                                     val duckEpIndex = AtomicInteger(0)
                                     val duckNextAllowed = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
                                     val duckCooldownMs = 15_000L
-                                    val duckBatchWanted = (duckBatchText.toIntOrNull() ?: 0).let { if (it <= 0) duckEps.size else it }
+                                    val duckParallelWanted = (duckParallelText.toIntOrNull() ?: 0).let { if (it <= 0) duckEps.size.coerceAtLeast(1) else it }
+                                    val duckBatchWanted = (duckBatchText.toIntOrNull() ?: 0).let { if (it <= 0) duckParallelWanted else it }
 
                                     suspend fun pickDuckEndpoint(): String {
                                         val eps = duckEps.ifEmpty { listOf(duckBaseUrl.ifBlank { "http://127.0.0.1:8080/v1" }.trimEnd('/')) }
@@ -674,7 +725,7 @@ fun DashboardScreen(container: AppContainer) {
                                             val chunkCharBudget = (16000 - promptOverhead).coerceIn(2000, 14000)
                                             val parts = com.example.data.duck.DuckAiClient.splitByCharBudget(baseText, chunkCharBudget)
                                             val totalChunks = parts.size.coerceAtLeast(1)
-                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = if (parallelFileChunks && totalChunks>1) minOf(duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)), totalChunks) else 1, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
+                                            withContext(Dispatchers.Main) { updateRow(idx) { it.copy(durationSec = durationSec, chunksTotal = totalChunks, chunksDone = 0, chunksActive = if (parallelFileChunks && totalChunks>1) minOf(duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)), totalChunks) else 1, status = "running", detail = if (totalChunks>1) "0/$totalChunks جزء (Duck)" else "بدء (Duck)") } }
                                             val answersArr = arrayOfNulls<String>(totalChunks)
                                             val doneChunks = java.util.concurrent.atomic.AtomicInteger(0)
                                             val fileFailed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -717,7 +768,7 @@ fun DashboardScreen(container: AppContainer) {
                                                 }.exceptionOrNull()
                                                 if (err == null) {
                                                     val dc = doneChunks.incrementAndGet()
-                                                    val activeNow = if (parallelFileChunks && totalChunks>1) (totalChunks - dc).coerceAtMost(duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1))).coerceAtLeast(0) else (if (dc < totalChunks) 1 else 0)
+                                                    val activeNow = if (parallelFileChunks && totalChunks>1) (totalChunks - dc).coerceAtMost(duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1))).coerceAtLeast(0) else (if (dc < totalChunks) 1 else 0)
                                                     withContext(Dispatchers.Main) { updateRow(idx) { it.copy(chunksDone = dc, chunksActive = activeNow, detail = if (totalChunks>1) "جزء ${chunkIndex+1}/$totalChunks ✓ ($dc/$totalChunks)" else "تم (جارٍ الحفظ...)", code = if (totalChunks>1) "..." else "...", model = modelName, status = "running") } }
                                                     return true
                                                 } else {
@@ -730,7 +781,7 @@ fun DashboardScreen(container: AppContainer) {
 
                                             val useParallelChunks = parallelFileChunks && totalChunks > 1
                                             if (useParallelChunks) {
-                                                val chunkConcurrency = duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)).coerceAtMost(totalChunks)
+                                                val chunkConcurrency = duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(totalChunks)
                                                 val semChunks = java.util.concurrent.Semaphore(chunkConcurrency)
                                                 kotlinx.coroutines.coroutineScope {
                                                     val jobs = parts.mapIndexed { chunkIndex, chunkText ->
@@ -970,7 +1021,7 @@ fun DashboardScreen(container: AppContainer) {
                                     } else if (smartRolling) {
                                         // وضع ذكي متدرج/دفعة: للـ Duck يبدأ دفعة حسب عدد الـ endpoints المحدد ثم يكمّل عند توفر فتحة
                                         val staggerMs = ((staggerSecText.toIntOrNull() ?: 3).coerceIn(0, 60)) * 1000L
-                                        val maxConcurrent = if (provider == "DUCKAI") duckBatchWanted.coerceIn(1, duckEps.size.coerceAtLeast(1)).coerceAtMost(20) else 2
+                                        val maxConcurrent = if (provider == "DUCKAI") duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50) else 2
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
                                         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Boolean>>()
                                         var launched = 0
