@@ -545,20 +545,27 @@ fun DashboardScreen(container: AppContainer) {
                             )
                         }
                         if (provider == "DUCKAI") {
-                            Text("توزيع عمل Duck:", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("وضع معالجة Duck:", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilterChip(
                                     selected = duckChunkMode == "file_chunks",
                                     onClick = { duckChunkMode = "file_chunks"; parallelFileChunks = false; cfg.edit().putString("duck_chunk_mode", "file_chunks").putBoolean("parallel_file_chunks", false).apply() },
-                                    label = { Text("ملفات متعددة (حسب البروكسيات)") }
+                                    label = { Text("ملفات متعددة بالتوازي (حسب عدد البروكسيات)") }
                                 )
                                 FilterChip(
                                     selected = duckChunkMode == "global_chunks",
                                     onClick = { duckChunkMode = "global_chunks"; parallelFileChunks = true; cfg.edit().putString("duck_chunk_mode", "global_chunks").putBoolean("parallel_file_chunks", true).apply() },
-                                    label = { Text("أجزاء الملفات دفعة واحدة") }
+                                    label = { Text("أجزاء ملف واحد/عدة ملفات دفعة واحدة (حسب الأجزاء والبروكسيات)") }
                                 )
                             }
-                            Text(if (duckChunkMode == "global_chunks") "يقسّم البروكسيات على أجزاء الملف/الملفات معًا (مثال: 20 جزء = 20 طلب متوازي)." else "يوزّع البروكسيات على ملفات مختلفة بالتوازي.", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                            Text(
+                                if (duckChunkMode == "global_chunks")
+                                    "مفعّل: يقسم البروكسيات على الأجزاء مباشرة. مثال: ملف واحد مقسّم 20 جزءًا → يُعالج 20 جزءًا معًا، والمتبقي يذهب لأجزاء الملف التالي."
+                                else
+                                    "مفعّل: كل بروكسي/endpoint يعالج ملفًا مختلفًا بالتوازي (الأجزاء داخل الملف تسلسلية).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant
+                            )
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 FilterChip(
@@ -1025,6 +1032,7 @@ fun DashboardScreen(container: AppContainer) {
                                             for ((ci, ct) in parts.withIndex()) tasks.add(GTask(idx, rowNow, ci, totalChunks, ct))
                                         }
                                         val maxConcurrent = duckBatchWanted.coerceIn(1, duckParallelWanted.coerceAtLeast(1)).coerceAtMost(50)
+                                        withContext(Dispatchers.Main) { statusMsg = if (tasks.isEmpty()) "لا توجد ملفات/أجزاء للمعالجة" else "بدء وضع الأجزاء العالمي: ${tasks.size} جزء · توازي $maxConcurrent" }
                                         val sem = java.util.concurrent.Semaphore(maxConcurrent)
                                         val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
                                         for (task in tasks) {
