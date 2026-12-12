@@ -1045,8 +1045,10 @@ fun DashboardScreen(container: AppContainer) {
                                                     if (stopFlag.get() || st.failed.get()) return@async
                                                     withContext(Dispatchers.Main) {
                                                         updateRow(task.fileIdx) {
-                                                            val active = (st.total - st.done.get()).coerceAtMost(maxConcurrent).coerceAtLeast(1)
-                                                            it.copy(status = "running", chunksActive = active, detail = "جزء ${task.chunkIndex+1}/${task.totalChunks}...", code = "...", model = duckModel.ifBlank { "gpt-6-luna" })
+                                                            if (it.status == "ok" || it.status == "error") it else {
+                                                                val active = (st.total - st.done.get()).coerceAtMost(maxConcurrent).coerceAtLeast(1)
+                                                                it.copy(status = "running", chunksActive = active, detail = "جزء ${task.chunkIndex+1}/${task.totalChunks}...", code = "...", model = duckModel.ifBlank { "gpt-6-luna" })
+                                                            }
                                                         }
                                                     }
                                                     val partHeader = if (task.totalChunks > 1) "\n\n[جزء ${task.chunkIndex+1}/${task.totalChunks} — أجب فقط عن محتوى هذا الجزء]" else ""
@@ -1059,7 +1061,7 @@ fun DashboardScreen(container: AppContainer) {
                                                         val ep = pickDuckEndpoint()
                                                         withContext(Dispatchers.Main) {
                                                             statusMsg = "Duck عالمي · ${doneCounter.get()}/${rows.size} ملف · جزء ${task.chunkIndex+1}/${task.totalChunks}"
-                                                            updateRow(task.fileIdx) { it.copy(status = "running", code = "...", detail = "جزء ${task.chunkIndex+1}/${task.totalChunks} · ${ep.substringAfter("://")}", model = duckModel.ifBlank { "gpt-6-luna" }) }
+                                                            updateRow(task.fileIdx) { if (it.status=="ok"||it.status=="error") it else it.copy(status = "running", code = "...", detail = "جزء ${task.chunkIndex+1}/${task.totalChunks} · ${ep.substringAfter("://")}", model = duckModel.ifBlank { "gpt-6-luna" }) }
                                                         }
                                                         val attemptErr = runCatching {
                                                             val answer = com.example.data.duck.DuckAiClient.chatCompletion(ep, duckModel.ifBlank { "gpt-6-luna" }, fullPrompt)
@@ -1083,11 +1085,11 @@ fun DashboardScreen(container: AppContainer) {
                                                     if (!ok) {
                                                         st.failed.set(true)
                                                         val msg = (lastErr?.message ?: "error").take(120)
-                                                        withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(status = "error", code = "ERR", detail = "جزء ${task.chunkIndex+1}: $msg") } }
+                                                        withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(status = "error", code = "ERR", detail = "جزء ${task.chunkIndex+1}: $msg", chunksActive = 0) } }
                                                         return@async
                                                     }
                                                     val dc = st.done.incrementAndGet()
-                                                    withContext(Dispatchers.Main) { updateRow(task.fileIdx) { it.copy(chunksDone = dc, chunksActive = (st.total - dc).coerceAtLeast(0), status = "running", detail = "تم جزء ${task.chunkIndex+1}/${task.totalChunks} ($dc/${st.total})") } }
+                                                    withContext(Dispatchers.Main) { updateRow(task.fileIdx) { if (it.status=="error") it else it.copy(chunksDone = dc, chunksActive = (st.total - dc).coerceAtLeast(0), status = "running", detail = "تم جزء ${task.chunkIndex+1}/${task.totalChunks} ($dc/${st.total})") } }
                                                     if (dc == st.total && !st.failed.get()) {
                                                         val answers = st.answers.filterNotNull()
                                                         if (answers.size == st.total) {
