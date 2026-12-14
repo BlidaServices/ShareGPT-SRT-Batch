@@ -1805,83 +1805,189 @@ fun ConversationScreen(
                                     if (content.isBlank()) { val d = doneCount.incrementAndGet(); prefs.edit().putInt(keyProgress, startIndex + d).apply(); return@async }
                                     val id = name.substringBeforeLast('.')
                                     val userDisplay = "[ملف] $name"
-                                    val fullPrompt = promptText + "\n\nاسم الملف: $name\nvideo_id:$id\n\nمحتوى الملف:\n" + content
-                                    container.database.messageDao().insertMessage(com.example.data.db.Message(conversationId = conversationId, role = "user", content = userDisplay, createdAt = System.currentTimeMillis()))
-                                    container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
-                                    var sent = false
-                                    var modelIdx = 0
-                                    while (!sent && modelIdx < chosenModels.size && !stopped.get() && isFolderBatchRunning) {
-                                        val modelName = chosenModels[modelIdx]
-                                        var tries = 0
-                                        var exhausted429 = 0
-                                        while (!sent && tries < keys.size && !stopped.get() && isFolderBatchRunning) {
-                                            val apiKey = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
-                                            tries++
-                                            if (minIntervalMs > 0) {
-                                                rateMutex.lock()
-                                                try {
-                                                    val now = System.currentTimeMillis()
-                                                    val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
-                                                    nextAllowedAt = maxOf(now, nextAllowedAt) + minIntervalMs
-                                                    if (waitMs > 0) kotlinx.coroutines.delay(waitMs)
-                                                } finally { rateMutex.unlock() }
+
+                                    fun splitSrtChunks(src: String, maxChars: Int = 12000): List<String> {
+                                        val normalized = src.replace("\r\n", "\n").replace('\r', '\n').trim()
+                                        if (normalized.length <= maxChars) return listOf(normalized)
+                                        val blocks = normalized.split(Regex("\n\s*\n"))
+                                        val out = mutableListOf<String>()
+                                        val cur = StringBuilder()
+                                        fun flush() { val s = cur.toString().trim(); if (s.isNotEmpty()) out.add(s); cur.clear() }
+                                        for (b in blocks) {
+                                            val block = b.trim(); if (block.isEmpty()) continue
+                                            if (block.length > maxChars) {
+                                                flush()
+                                                var i = 0
+                                                while (i < block.length) { val end = minOf(i + maxChars, block.length); out.add(block.substring(i, end).trim()); i = end }
+                                                continue
                                             }
-                                            val full = StringBuilder()
-                                            val err = runCatching {
-                                                container.geminiChatService.streamChatResponse(
-                                                    apiKey = apiKey,
-                                                    modelName = modelName,
-                                                    promptSystemInstruction = prompt?.content ?: "",
-                                                    history = emptyList(),
-                                                    currentUserMessage = fullPrompt
-                                                ).collect { chunk -> full.append(chunk); currentStreamingChunk = "[$name] " + full.toString().takeLast(200) }
-                                            }.exceptionOrNull()
-                                            if (err == null && full.isNotBlank()) {
-                                                val answer = full.toString()
-                                                container.database.messageDao().insertMessage(com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer, createdAt = System.currentTimeMillis()))
-                                                container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
-                                                runCatching {
-                                                    val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
-                                                    val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
-                                                    var resultsFolderId: String? = null
-                                                    context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
-                                                        val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                                                        val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                                                        val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
-                                                        while (c.moveToNext()) {
-                                                            val n = if (nIdx >= 0) c.getString(nIdx) else null
-                                                            val m = if (mIdx >= 0) c.getString(mIdx) else null
-                                                            val idv = if (idIdx >= 0) c.getString(idIdx) else null
-                                                            if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
-                                                        }
-                                                    }
-                                                    val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                                                    val targetFolderUri = if (resultsFolderId != null) android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId) else android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results") ?: parentDocUri
-                                                    val outName = "$id.json"
-                                                    val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
-                                                    context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
-                                                        val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID); val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                                                        while (c.moveToNext()) { val n = if (nIdx >= 0) c.getString(nIdx) else null; val idv = if (idIdx >= 0) c.getString(idIdx) else null; if (n == outName && idv != null) { android.provider.DocumentsContract.deleteDocument(context.contentResolver, android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)); break } }
-                                                    }
-                                                    val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
-                                                    if (outUri != null) context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
-                                                }
-                                                val d = doneCount.incrementAndGet(); prefs.edit().putInt(keyProgress, startIndex + d).apply()
-                                                folderBatchStatus = "تم ${startIndex + d}/${files.size}"
-                                                sent = true
-                                            } else {
-                                                val msg = ((err?.message ?: "") + " " + (err?.cause?.message ?: "")).lowercase()
-                                                val isRate = msg.contains("429") || msg.contains("quota") || msg.contains("resource_exhausted") || msg.contains("rate limit")
-                                                val isBadKey = msg.contains("403") || msg.contains("permission_denied") || msg.contains("api key not valid") || msg.contains("free tier is not available") || msg.contains("api_key_invalid") || msg.contains("leaked")
-                                                val isTemp = msg.contains("503") || msg.contains("overloaded") || msg.contains("unavailable") || msg.contains("timeout")
-                                                val isParse = msg.contains("missingfieldexception") || msg.contains("serialization")
-                                                if (isRate) { exhausted429++; continue }
-                                                if (isBadKey || isParse || isTemp) { continue }
-                                                break
+                                            val add = (if (cur.isEmpty()) 0 else 2) + block.length
+                                            if (cur.isNotEmpty() && cur.length + add > maxChars) flush()
+                                            if (cur.isNotEmpty()) cur.append("\n\n")
+                                            cur.append(block)
+                                        }
+                                        flush()
+                                        return if (out.isEmpty()) listOf(normalized.take(maxChars)) else out
+                                    }
+                                    fun extractJsonObject(s: String): String? {
+                                        val t0 = s.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                                        val start = t0.indexOf('{'); val end = t0.lastIndexOf('}')
+                                        return if (start >= 0 && end > start) t0.substring(start, end + 1) else null
+                                    }
+                                    fun mergeChunkJson(chunksJson: List<String>, videoId: String): String {
+                                        val allItems = org.json.JSONArray()
+                                        var sourceTitle = ""
+                                        var contentType = ""
+                                        var coverageNotes = ""
+                                        for (cj in chunksJson) {
+                                            runCatching {
+                                                val obj = org.json.JSONObject(cj)
+                                                if (sourceTitle.isBlank()) sourceTitle = obj.optString("source_title", "")
+                                                if (contentType.isBlank()) contentType = obj.optString("content_type", "")
+                                                val cn = obj.optString("coverage_notes", "")
+                                                if (cn.isNotBlank()) coverageNotes = if (coverageNotes.isBlank()) cn else coverageNotes + " | " + cn
+                                                val arr = obj.optJSONArray("timed_seo_items") ?: org.json.JSONArray()
+                                                for (i in 0 until arr.length()) allItems.put(arr.get(i))
                                             }
                                         }
-                                        if (!sent && exhausted429 >= keys.size) { modelIdx++; continue }
-                                        if (!sent) break
+                                        val out = org.json.JSONObject()
+                                        out.put("video_id", videoId)
+                                        if (sourceTitle.isNotBlank()) out.put("source_title", sourceTitle)
+                                        if (contentType.isNotBlank()) out.put("content_type", contentType)
+                                        out.put("language", "ar")
+                                        if (coverageNotes.isNotBlank()) out.put("coverage_notes", coverageNotes)
+                                        out.put("timed_seo_items", allItems)
+                                        return out.toString()
+                                    }
+                                    fun lastEndTimeFromJson(cj: String): String {
+                                        return runCatching {
+                                            val obj = org.json.JSONObject(cj)
+                                            val arr = obj.optJSONArray("timed_seo_items") ?: return@runCatching ""
+                                            if (arr.length() == 0) return@runCatching ""
+                                            arr.getJSONObject(arr.length() - 1).optString("end_time", "")
+                                        }.getOrDefault("")
+                                    }
+
+                                    val chunks = splitSrtChunks(content, 12000)
+                                    container.database.messageDao().insertMessage(com.example.data.db.Message(conversationId = conversationId, role = "user", content = userDisplay + " (${chunks.size} chunks)", createdAt = System.currentTimeMillis()))
+                                    container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
+
+                                    var fileOk = false
+                                    var modelIdx = 0
+                                    val mergedChunks = mutableListOf<String>()
+                                    while (!fileOk && modelIdx < chosenModels.size && !stopped.get() && isFolderBatchRunning) {
+                                        val modelName = chosenModels[modelIdx]
+                                        mergedChunks.clear()
+                                        val historyForFile = mutableListOf<com.example.data.db.Message>()
+                                        var lastEnd = ""
+                                        var chunkIdx = 0
+                                        var failedFile = false
+                                        while (chunkIdx < chunks.size && !failedFile && !stopped.get() && isFolderBatchRunning) {
+                                            val chunkText = chunks[chunkIdx]
+                                            val partPrompt = buildString {
+                                                append(promptText)
+                                                append("\n\nاسم الملف: ").append(name)
+                                                append("\nvideo_id:").append(id)
+                                                append("\nchunk: ").append(chunkIdx + 1).append("/").append(chunks.size)
+                                                if (lastEnd.isNotBlank()) {
+                                                    append("\nlast_end_time: ").append(lastEnd)
+                                                    append("\nتابع من بعد last_end_time مباشرة. لا تكرر أي توقيتات أو عناصر سابقة. start_time لأول عنصر في هذا الجزء يجب أن يكون >= last_end_time.")
+                                                }
+                                                append("\n\nمحتوى الجزء:\n").append(chunkText)
+                                            }
+                                            var sent = false
+                                            var tries = 0
+                                            var exhausted429 = 0
+                                            while (!sent && tries < keys.size && !stopped.get() && isFolderBatchRunning) {
+                                                val apiKey = keys[Math.floorMod(keyIndex.getAndIncrement(), keys.size)]
+                                                tries++
+                                                if (minIntervalMs > 0) {
+                                                    rateMutex.lock()
+                                                    try {
+                                                        val now = System.currentTimeMillis()
+                                                        val waitMs = (nextAllowedAt - now).coerceAtLeast(0)
+                                                        nextAllowedAt = maxOf(now, nextAllowedAt) + minIntervalMs
+                                                        if (waitMs > 0) kotlinx.coroutines.delay(waitMs)
+                                                    } finally { rateMutex.unlock() }
+                                                }
+                                                val full = StringBuilder()
+                                                val err = runCatching {
+                                                    container.geminiChatService.streamChatResponse(
+                                                        apiKey = apiKey,
+                                                        modelName = modelName,
+                                                        promptSystemInstruction = prompt?.content ?: "",
+                                                        history = historyForFile.toList(),
+                                                        currentUserMessage = partPrompt
+                                                    ).collect { chunk -> full.append(chunk); currentStreamingChunk = "[$name ${chunkIdx + 1}/${chunks.size}] " + full.toString().takeLast(200) }
+                                                }.exceptionOrNull()
+                                                if (err == null && full.isNotBlank()) {
+                                                    val answer = full.toString()
+                                                    val json = extractJsonObject(answer)
+                                                    if (json != null) {
+                                                        mergedChunks.add(json)
+                                                        lastEnd = lastEndTimeFromJson(json).ifBlank { lastEnd }
+                                                        historyForFile.add(com.example.data.db.Message(conversationId = conversationId, role = "user", content = "[${id}] chunk ${chunkIdx + 1}/${chunks.size}", createdAt = System.currentTimeMillis()))
+                                                        historyForFile.add(com.example.data.db.Message(conversationId = conversationId, role = "model", content = json, createdAt = System.currentTimeMillis()))
+                                                        sent = true
+                                                    } else {
+                                                        // bad format, retry as temp
+                                                        continue
+                                                    }
+                                                } else {
+                                                    val msg = ((err?.message ?: "") + " " + (err?.cause?.message ?: "")).lowercase()
+                                                    val isRate = msg.contains("429") || msg.contains("quota") || msg.contains("resource_exhausted") || msg.contains("rate limit")
+                                                    val isBadKey = msg.contains("403") || msg.contains("permission_denied") || msg.contains("api key not valid") || msg.contains("free tier is not available") || msg.contains("api_key_invalid") || msg.contains("leaked")
+                                                    val isTemp = msg.contains("503") || msg.contains("overloaded") || msg.contains("unavailable") || msg.contains("timeout")
+                                                    val isParse = msg.contains("missingfieldexception") || msg.contains("serialization")
+                                                    if (isRate) { exhausted429++; continue }
+                                                    if (isBadKey || isParse || isTemp) { continue }
+                                                    break
+                                                }
+                                            }
+                                            if (!sent) {
+                                                if (exhausted429 >= keys.size) { modelIdx++; failedFile = true; break }
+                                                failedFile = true; break
+                                            }
+                                            chunkIdx++
+                                        }
+                                        if (!failedFile && mergedChunks.size == chunks.size) {
+                                            val answer = mergeChunkJson(mergedChunks, id)
+                                            container.database.messageDao().insertMessage(com.example.data.db.Message(conversationId = conversationId, role = "model", content = answer, createdAt = System.currentTimeMillis()))
+                                            container.database.conversationDao().updateLastMessageAt(conversationId, System.currentTimeMillis())
+                                            runCatching {
+                                                val docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+                                                val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+                                                var resultsFolderId: String? = null
+                                                context.contentResolver.query(childrenUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME, android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                                                    val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                                                    val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                    val mIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+                                                    while (c.moveToNext()) {
+                                                        val n = if (nIdx >= 0) c.getString(nIdx) else null
+                                                        val m = if (mIdx >= 0) c.getString(mIdx) else null
+                                                        val idv = if (idIdx >= 0) c.getString(idIdx) else null
+                                                        if (n == "SRT_QA_results" && m == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) { resultsFolderId = idv; break }
+                                                    }
+                                                }
+                                                val parentDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                                val targetFolderUri = if (resultsFolderId != null) android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, resultsFolderId) else android.provider.DocumentsContract.createDocument(context.contentResolver, parentDocUri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR, "SRT_QA_results") ?: parentDocUri
+                                                val outName = "$id.json"
+                                                val targetChildren = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, android.provider.DocumentsContract.getDocumentId(targetFolderUri))
+                                                context.contentResolver.query(targetChildren, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID, android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+                                                    val idIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID); val nIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                                                    while (c.moveToNext()) { val n = if (nIdx >= 0) c.getString(nIdx) else null; val idv = if (idIdx >= 0) c.getString(idIdx) else null; if (n == outName && idv != null) { android.provider.DocumentsContract.deleteDocument(context.contentResolver, android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, idv)); break } }
+                                                }
+                                                val outUri = android.provider.DocumentsContract.createDocument(context.contentResolver, targetFolderUri, "application/json", outName)
+                                                if (outUri != null) context.contentResolver.openOutputStream(outUri, "wt")?.use { os -> os.write(answer.toByteArray()) }
+                                            }
+                                            val d = doneCount.incrementAndGet(); prefs.edit().putInt(keyProgress, startIndex + d).apply()
+                                            folderBatchStatus = "تم ${startIndex + d}/${files.size}"
+                                            fileOk = true
+                                        } else if (!stopped.get() && modelIdx < chosenModels.size) {
+                                            modelIdx++
+                                        } else {
+                                            break
+                                        }
                                     }
                                     if (!sent && isFolderBatchRunning) { stopped.set(true); folderBatchStatus = "توقف عند $name" }
                                 } finally { sem.release() }
