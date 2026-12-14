@@ -1809,7 +1809,7 @@ fun ConversationScreen(
                                     fun splitSrtChunks(src: String, maxChars: Int = 12000): List<String> {
                                         val normalized = src.replace("\r\n", "\n").replace('\r', '\n').trim()
                                         if (normalized.length <= maxChars) return listOf(normalized)
-                                        val blocks = normalized.split(Regex("\n\s*\n"))
+                                        val blocks = normalized.split(Regex("""\n\s*\n"""))
                                         val out = mutableListOf<String>()
                                         val cur = StringBuilder()
                                         fun flush() { val s = cur.toString().trim(); if (s.isNotEmpty()) out.add(s); cur.clear() }
@@ -1989,7 +1989,7 @@ fun ConversationScreen(
                                             break
                                         }
                                     }
-                                    if (!sent && isFolderBatchRunning) { stopped.set(true); folderBatchStatus = "توقف عند $name" }
+                                    if (!fileOk && isFolderBatchRunning && !stopped.get()) { stopped.set(true); folderBatchStatus = "توقف عند $name" }
                                 } finally { sem.release() }
                             }
                         }
