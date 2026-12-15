@@ -187,7 +187,7 @@ class BatchForegroundService : Service() {
                 val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                 if (id != null && name != null && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (ext in listOf("srt", "vtt", "txt")) {
+                    if (ext in listOf("srt", "vtt", "txt", "json")) {
                         items.add(name to DocumentsContract.buildDocumentUriUsingTree(treeUri, id))
                     }
                 }

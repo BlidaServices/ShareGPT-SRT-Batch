@@ -114,7 +114,7 @@ fun PromptEditorDialog(
                     val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                     if (name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
                         val ext = name.substringAfterLast('.', "").lowercase()
-                        if (ext in listOf("srt","vtt","txt")) count++
+                        if (ext in listOf("srt", "vtt", "txt", "json")) count++
                     }
                 }
             }

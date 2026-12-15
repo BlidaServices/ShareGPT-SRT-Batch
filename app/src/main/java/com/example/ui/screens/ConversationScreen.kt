@@ -1695,7 +1695,7 @@ fun ConversationScreen(
                     val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                     if (id != null && name != null && mime != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
                         val ext = name.substringAfterLast('.', "").lowercase()
-                        if (ext in listOf("srt", "vtt", "txt")) {
+                        if (ext in listOf("srt", "vtt", "txt", "json")) {
                             val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
                             items.add(name to fileUri)
                         }

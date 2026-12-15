@@ -260,7 +260,7 @@ fun DashboardScreen(container: AppContainer) {
                 val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                 if (id != null && name != null && mime != DocumentsContract.Document.MIME_TYPE_DIR) {
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (ext in listOf("srt", "vtt", "txt")) {
+                    if (ext in listOf("srt", "vtt", "txt", "json")) {
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
                         val vid = name.substringBeforeLast('.').let { if (it.endsWith(".ar-orig")) it.removeSuffix(".ar-orig") else it }
                         items.add(FileRow(name = name, id = vid, uri = fileUri, durationSec = 0, chunksTotal = 1, chunksDone = 0))
